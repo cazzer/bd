@@ -161,6 +161,20 @@ Items are `inbox_item` nodes (`packages/core/src/inbox.ts`). The app makes no mo
 
 Headless, e.g. from launchd/cron: `claude -p --mcp-config .mcp.json "/inbox-ingest"`. Put the CLIs on `PATH` once: `ln -sf "$PWD/bin/inbox" "$PWD/bin/inbox-watch" ~/.local/bin/`.
 
+## Transcription vocabulary
+
+The live recorder asks the brain for a short list of words to put in Whisper's prompt, so domain words ("chain of custody", "CSA", "rest time") are spelled right. The list is chosen per meeting and capped, because a long hint list makes Whisper hallucinate hint words during silence. No model is involved anywhere.
+
+| What | How |
+|---|---|
+| Mine terms from written content | `pnpm ingest:vocabulary`: acronyms, proper nouns, and multi-word phrases from every written node (not transcripts or code), written as `vocabulary_term` nodes under `vocabulary`. Re-run after big ingests. The slice reports when it last ran (`minedAt`). |
+| Fix a misheard word | Tell your Claude session ("cherubles was chain of custody"). It calls `brain_correct_transcript` on the utterance. Corrections always come first in the list. |
+| Attach the calendar event | A session with a calendar connector calls `brain_set_meeting_context` (title, attendees, optional speaker names). The recorder never reads a calendar. |
+| Keep a term out | Set `excluded: true` on its `vocabulary_term` node through `brain_write`. Re-mining keeps the flag. |
+| Preview a meeting's list | `brain_vocabulary` with the meeting id, or a title |
+
+The recorder calls `POST http://127.0.0.1:5320/vocabulary/slice` with `{ "meetingId": "<its meeting uuid>" }` at meeting start and about every 2 minutes. The response is `{ prompt, terms: [{ term, tier, reason }], context, maxTerms, maxChars, dropped, minedAt }`. Tiers come in this order: corrections, then terms found in nodes matching the meeting's title and attendees, then the most-used recent terms. `maxTerms` (default 24, max 60) and `maxChars` (default 400, max 1,000) are request settings. The contract is in `apps/mcp/src/vocabulary-slice.ts` and `openspec/changes/transcription-vocabulary/design.md`.
+
 ## Visual reviews
 
 An agent asks a person to accept screenshots with one command, run from a registered checkout or any git worktree of one:

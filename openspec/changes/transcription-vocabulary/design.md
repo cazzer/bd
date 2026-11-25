@@ -47,7 +47,7 @@ See proposal.md for why. What exists today that shapes the approach:
 
 `mineVocabulary(db)` pages canonical nodes (`resolved_nodes`, keyset on id, 1,000 rows a page). It excludes the node types `utterance`, `meeting`, `file`, `directory`, `repo`, `vocabulary_term`, and `transcript_correction`, and folds each page into the running counts. Then it filters:
 - source count ≥ 2 for acronyms and proper terms, ≥ 3 for phrases;
-- **boilerplate**: for any node type with ≥ 20 nodes, a term found in more than 30% of that type's nodes is dropped (template labels, sign-offs);
+- **boilerplate**: for any node type with ≥ 20 nodes, a term found in more than 60% of that type's nodes is dropped (template footers, sign-offs). The first draft said 30%, but on a small corpus that dropped real high-frequency names (Quillfern in more than half of a type's nodes). Template text sits near 100%, and bold markdown labels are already stripped before extraction;
 - at most 2,000 terms are kept, by source count, so one huge import cannot bloat the table.
 
 All thresholds are exported constants, tuned against the live brain during the build (task 6), with the values recorded there.
@@ -139,7 +139,7 @@ Recorder guidance (for the recorder crew, documented in the module header):
 3. Prefix `prompt` with any pinned names from the settings file, then encode it and truncate by tokens.
 4. Apply a new prompt from the next chunk on. Never re-transcribe audio that is already final.
 
-Routing follows `/ingest/recorder`: `apps/mcp/src/vocabulary-slice.ts` exports `VOCABULARY_SLICE_PATH` and `answerVocabularySlice(body, { db })`, and `http-server.ts` dispatches to it after `/healthz`. `brain_vocabulary` calls the same `getVocabularySlice` with the same zod schema, so the two cannot drift.
+Routing follows `/ingest/recorder`: `apps/mcp/src/vocabulary-slice.ts` exports `VOCABULARY_SLICE_PATH` and `answerVocabularySlice(body, { db })`, and `http-server.ts` dispatches to it after `/healthz`. `brain_vocabulary` calls the same `getVocabularySlice`. Validation is core's `resolveVocabularySliceInput` alone (core takes no zod dependency). The tool's zod schema only describes the input for the advertised JSON schema, so the two cannot drift.
 
 *Alternatives rejected*: `GET` with query parameters (attendee arrays are awkward and they would land in logs); an MCP tool only (the recorder would need an MCP session handshake for one read, which the recorder crew already rejected for ingest); the web server (only up under `pnpm dev`).
 

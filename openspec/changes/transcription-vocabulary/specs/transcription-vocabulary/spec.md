@@ -144,7 +144,7 @@ A slice request MAY name a meeting by the recorder's meeting id or by the meetin
 
 ### Requirement: Per-meeting vocabulary slice is ranked in three tiers
 
-Given optional meeting context (title, attendees as email plus optional name, hint strings), the system SHALL return terms in tiers: every distinct corrected `meant` first; then mined terms appearing in the nodes that match the context; then the remaining mined terms by source count, weighted toward recent sources. A term SHALL appear once, in its highest tier, compared case-insensitively. A `heard` value SHALL never appear.
+Given optional meeting context (title, attendees as email plus optional name, hint strings), the system SHALL return terms in tiers: every distinct corrected `meant` first; then mined terms appearing in the nodes that match the context; then the remaining mined terms by source count, weighted toward recent sources. A term SHALL appear once, in its highest tier, compared case-insensitively. A `heard` value SHALL never appear as a term or in the prompt.
 
 #### Scenario: Sample call context
 - **WHEN** corrections exist for "cherubles" → "chain of custody", "C&S partners" → "CSA", and "rust times" → "rest times", and a slice is asked for a meeting titled "Quillfern <> Bramble: roast schedule and chain of custody"

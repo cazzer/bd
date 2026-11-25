@@ -619,3 +619,37 @@ export class NotAnInboxItemError extends KnowledgeStoreError {
     super(`node ${nodeId} is not an inbox item: its node_type is ${JSON.stringify(nodeType)}, not "inbox_item"`);
   }
 }
+
+/** A transcription-vocabulary slice request breaks its input contract (vocabulary.ts). */
+export class InvalidVocabularySliceError extends KnowledgeStoreError {
+  constructor(
+    readonly field: string,
+    reason: string,
+  ) {
+    super(`${field}: ${reason}`);
+  }
+}
+
+/** A `transcript_correction` breaks its contract, or names a target that is not an utterance containing `heard` (transcript-corrections.ts). */
+export class InvalidTranscriptCorrectionError extends KnowledgeStoreError {
+  constructor(
+    readonly field: string,
+    readonly value: unknown,
+    reason: string,
+    readonly itemLabel?: string,
+  ) {
+    super(`invalid transcript correction${itemLabel === undefined ? "" : ` ${itemLabel}`}: ${field} (got ${JSON.stringify(value)}) ${reason}`);
+  }
+}
+
+/** A `meeting_context` breaks its contract, or names no stored meeting (meeting-context.ts). */
+export class InvalidMeetingContextError extends KnowledgeStoreError {
+  constructor(
+    readonly field: string,
+    readonly value: unknown,
+    reason: string,
+    readonly itemLabel?: string,
+  ) {
+    super(`invalid meeting context${itemLabel === undefined ? "" : ` ${itemLabel}`}: ${field} (got ${JSON.stringify(value)}) ${reason}`);
+  }
+}

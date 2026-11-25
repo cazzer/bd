@@ -34,6 +34,13 @@ import {
   type ReadyWorkItem,
   retrieve,
   type RetrieveOptions,
+  getVocabularySlice,
+  MAX_SLICE_HINT_LENGTH,
+  MAX_SLICE_HINTS,
+  MAX_SLICE_MAX_CHARS,
+  MAX_SLICE_MAX_TERMS,
+  MAX_SLICE_TITLE_LENGTH,
+  MIN_SLICE_MAX_CHARS,
 } from "@breakdown/core";
 import { z } from "zod";
 import { boundResponse } from "../budget.js";
@@ -451,4 +458,37 @@ export const readyTool: ToolDef<typeof readySchema> = {
   },
 };
 
-export const readTools: ToolDef[] = [searchTool, getTool, neighborsTool, mapTool, historyTool, listTool, readyTool];
+// --- brain_vocabulary --------------------------------------------------------
+
+/**
+ * Mirrors POST /vocabulary/slice's body for the advertised JSON schema;
+ * core's `resolveVocabularySliceInput` is still the validation of record,
+ * so the tool and the route cannot drift (vocabulary-slice.ts).
+ */
+const vocabularySchema = z.object({
+  meetingId: z.string().min(1).max(64).optional(),
+  title: z.string().max(MAX_SLICE_TITLE_LENGTH).optional(),
+  attendees: z.array(z.object({ email: z.string().min(1).max(254), name: z.string().min(1).max(200).optional() }).strict()).max(100).optional(),
+  hints: z.array(z.string().max(MAX_SLICE_HINT_LENGTH)).max(MAX_SLICE_HINTS).optional(),
+  maxTerms: z.number().int().min(1).max(MAX_SLICE_MAX_TERMS).optional(),
+  maxChars: z.number().int().min(MIN_SLICE_MAX_CHARS).max(MAX_SLICE_MAX_CHARS).optional(),
+});
+
+export const vocabularyTool: ToolDef<typeof vocabularySchema> = {
+  name: "brain_vocabulary",
+  description:
+    "Preview the vocabulary the live recorder will give Whisper for a meeting — exactly what POST /vocabulary/slice answers for the same input. Pass the recorder's meetingId " +
+    "(title and attendees then come from its brain_set_meeting_context node, else the meeting's own title), and/or an explicit title, attendees [{email, name?}], and hints. " +
+    "Returns `prompt` (terms joined by \", \"), `terms` [{term, tier: correction|context|global, reason}], `context` (meetingFound, title, titleFrom, attendeeCount), the caps " +
+    `applied (maxTerms default 24, max ${MAX_SLICE_MAX_TERMS}; maxChars default 400, max ${MAX_SLICE_MAX_CHARS}), how many candidates the caps dropped, and minedAt (when ` +
+    "pnpm ingest:vocabulary last ran). Corrections (brain_correct_transcript) always come first; then mined terms found in nodes matching the meeting; then the most-used recent " +
+    "terms. A mined term can be kept out of every slice by setting excluded: true on its vocabulary_term node.",
+  schema: vocabularySchema,
+  isWrite: false,
+  async handler(ctx: ToolContext, args) {
+    // Bounded by construction (≤ 60 terms, each with a one-line reason), far under the response budget.
+    return { ...(await getVocabularySlice(ctx.db, args, ctx.vocabularyScope ?? {})) };
+  },
+};
+
+export const readTools: ToolDef[] = [searchTool, getTool, neighborsTool, mapTool, historyTool, listTool, readyTool, vocabularyTool];
