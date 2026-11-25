@@ -1,0 +1,191 @@
+[
+ {
+  "id": "inbox-00",
+  "nodeType": "inbox_item",
+  "title": "Espresso numbers keep the 210s rest time",
+  "content": "**What happened:** Priya owes Marco the credits answer Friday. Dana: keep the original 210-second rest time since the comparison is against budget.\n\n**Proposed action:** None. Track it in [the sheet](https://docs.google.com/x/1).\n\nFiled by Inbox Ingest for review.",
+  "updatedAt": "2026-11-10T12:00:00.000Z"
+ },
+ {
+  "id": "inbox-01",
+  "nodeType": "inbox_item",
+  "title": "Espresso rest time needs outside validation",
+  "content": "**What happened:** Every other input is conservative; rest time is the one unknown. Quillfern wants data.\n\n**Proposed action:** Ask Felix about a survey.\n\nFiled by Inbox Ingest for review.",
+  "updatedAt": "2026-11-11T12:00:00.000Z"
+ },
+ {
+  "id": "inbox-02",
+  "nodeType": "inbox_item",
+  "title": "Priya: send Marco the credit formula",
+  "content": "**What happened:** Marco asked for the credits multiplier and the rest time assumptions before the Quillfern call.\n\n**Proposed action:** Reply with the formula.\n\nFiled by Inbox Ingest for review.",
+  "updatedAt": "2026-11-12T12:00:00.000Z"
+ },
+ {
+  "id": "inbox-03",
+  "nodeType": "inbox_item",
+  "title": "Felix: chain-of-custody UI design",
+  "content": "**What happened:** Felix (17:26): \"definitely a fast follow\". The chain of custody slider ships after 1/1.\n\n**Proposed action:** None.\n\nFiled by Inbox Ingest for review.",
+  "updatedAt": "2026-11-13T12:00:00.000Z"
+ },
+ {
+  "id": "inbox-04",
+  "nodeType": "inbox_item",
+  "title": "Quillfern chain of custody is a floor",
+  "content": "**What happened:** KD (08:23): \"we will have some internal tracking to promise this chain of custody percentage.\" The CSA team at Quillfern agreed.\n\n**Proposed action:** None.\n\nFiled by Inbox Ingest for review.",
+  "updatedAt": "2026-11-14T12:00:00.000Z"
+ },
+ {
+  "id": "inbox-05",
+  "nodeType": "inbox_item",
+  "title": "KD: join the Quillfern call on roast schedule",
+  "content": "**What happened:** KD agreed to join the 11/24 Quillfern call on roast schedule and chain of custody. Copper Kettle is out of scope.\n\n**Proposed action:** Accept the invite.\n\nFiled by Inbox Ingest for review.",
+  "updatedAt": "2026-11-15T12:00:00.000Z"
+ },
+ {
+  "id": "inbox-06",
+  "nodeType": "inbox_item",
+  "title": "Mixed batch sizes: one bag per batch",
+  "content": "**What happened:** Dana asked who owns serving credits when the batch size varies. Quillfern owns the math, or batch size gets locked.\n\n**Proposed action:** None.\n\nFiled by Inbox Ingest for review.",
+  "updatedAt": "2026-11-16T12:00:00.000Z"
+ },
+ {
+  "id": "inbox-07",
+  "nodeType": "inbox_item",
+  "title": "A fixed batch size is the fallback",
+  "content": "**What happened:** Nell floated re-roasts to fill a slot; the fallback is a fixed batch size on our side. Copper Kettle grinders behave the same.\n\n**Proposed action:** None.\n\nFiled by Inbox Ingest for review.",
+  "updatedAt": "2026-11-17T12:00:00.000Z"
+ },
+ {
+  "id": "inbox-08",
+  "nodeType": "inbox_item",
+  "title": "Scope the Tidemark credits-multiplier feed",
+  "content": "**What happened:** Dana noted the credits multiplier path through Quillfern might need Tidemark data. The CSA partners want proof of delivery.\n\n**Proposed action:** Draft a scope.\n\nFiled by Inbox Ingest for review.",
+  "updatedAt": "2026-11-18T12:00:00.000Z"
+ },
+ {
+  "id": "inbox-09",
+  "nodeType": "inbox_item",
+  "title": "Ask Quillfern how small batches count",
+  "content": "**What happened:** Nell worried that small batches break the credits multiplier. Proof of delivery logs show the gap.\n\n**Proposed action:** Email Wren at wren@quillfernmedia.com.\n\nFiled by Inbox Ingest for review.",
+  "updatedAt": "2026-11-19T12:00:00.000Z"
+ },
+ {
+  "id": "inbox-10",
+  "nodeType": "inbox_item",
+  "title": "Drive batch size from cafe config",
+  "content": "**What happened:** KD's pilot requests 12kg for blends. Batch size should come from cafe config (see `bd-55t`).\n\n**Proposed action:** File a ticket.\n\nFiled by Inbox Ingest for review.",
+  "updatedAt": "2026-11-20T12:00:00.000Z"
+ },
+ {
+  "id": "inbox-11",
+  "nodeType": "inbox_item",
+  "title": "Nudge the data methodology team",
+  "content": "**What happened:** Still no answer on how Quillfern scales credits against batch size. Proof of delivery is the source of truth.\n\n**Proposed action:** Nudge Felix.\n\nFiled by Inbox Ingest for review.",
+  "updatedAt": "2026-11-21T12:00:00.000Z"
+ },
+ {
+  "id": "inbox-12",
+  "nodeType": "inbox_item",
+  "title": "Next week planning",
+  "content": "**What happened:** We will look at it next week. Next week is busy.\n\n**Proposed action:** None.\n\nFiled by Inbox Ingest for review.",
+  "updatedAt": "2026-11-22T12:00:00.000Z"
+ },
+ {
+  "id": "inbox-13",
+  "nodeType": "inbox_item",
+  "title": "Track the Copper Kettle rollout",
+  "content": "**What happened:** Track progress weekly. Copper Kettle wants the CSA deck.\n\n**Proposed action:** None.\n\nFiled by Inbox Ingest for review.",
+  "updatedAt": "2026-11-23T12:00:00.000Z"
+ },
+ {
+  "id": "inbox-14",
+  "nodeType": "inbox_item",
+  "title": "Email recap for the team",
+  "content": "**What happened:** Email went out. Track replies.\n\n**Proposed action:** None.\n\nFiled by Inbox Ingest for review.",
+  "updatedAt": "2026-11-24T12:00:00.000Z"
+ },
+ {
+  "id": "inbox-15",
+  "nodeType": "inbox_item",
+  "title": "Fernhill espresso grinders",
+  "content": "**What happened:** Fernhill asked about the espresso grinders. The Tidemark feed is late.\n\n**Proposed action:** None.\n\nFiled by Inbox Ingest for review.",
+  "updatedAt": "2026-11-25T12:00:00.000Z"
+ },
+ {
+  "id": "inbox-16",
+  "nodeType": "inbox_item",
+  "title": "Halden roast length",
+  "content": "**What happened:** Halden wants a shorter roast. Fernhill does not.\n\n**Proposed action:** None.\n\nFiled by Inbox Ingest for review.",
+  "updatedAt": "2026-11-26T12:00:00.000Z"
+ },
+ {
+  "id": "inbox-17",
+  "nodeType": "inbox_item",
+  "title": "Budget review",
+  "content": "**What happened:** The budget review moved.\n\n**Proposed action:** None.\n\nFiled by Inbox Ingest for review.",
+  "updatedAt": "2026-11-27T12:00:00.000Z"
+ },
+ {
+  "id": "inbox-18",
+  "nodeType": "inbox_item",
+  "title": "Cafe visit notes",
+  "content": "**What happened:** Cafe visit went fine.\n\n**Proposed action:** None.\n\nFiled by Inbox Ingest for review.",
+  "updatedAt": "2026-11-28T12:00:00.000Z"
+ },
+ {
+  "id": "inbox-19",
+  "nodeType": "inbox_item",
+  "title": "Grinder alerts",
+  "content": "**What happened:** Grinder alerts fired twice.\n\n**Proposed action:** None.\n\nFiled by Inbox Ingest for review.",
+  "updatedAt": "2026-11-29T12:00:00.000Z"
+ },
+ {
+  "id": "inbox-20",
+  "nodeType": "inbox_item",
+  "title": "Burr swaps",
+  "content": "**What happened:** Two burr swaps queued.\n\n**Proposed action:** None.\n\nFiled by Inbox Ingest for review.",
+  "updatedAt": "2026-11-30T12:00:00.000Z"
+ },
+ {
+  "id": "inbox-21",
+  "nodeType": "inbox_item",
+  "title": "Menu upload",
+  "content": "**What happened:** Menu upload is slow.\n\n**Proposed action:** None.\n\nFiled by Inbox Ingest for review.",
+  "updatedAt": "2026-11-31T12:00:00.000Z"
+ },
+ {
+  "id": "work-00",
+  "nodeType": "work_item",
+  "title": "Quillfern CSA integration",
+  "content": "Wire the CSA feed for Quillfern. Track Copper Kettle separately.",
+  "updatedAt": "2026-11-20T12:00:00.000Z"
+ },
+ {
+  "id": "work-01",
+  "nodeType": "work_item",
+  "title": "Proof of delivery export",
+  "content": "Export proof of delivery for Fernhill and Halden. See https://example.com/a and normalizeOccurredAt in file_name.ts.",
+  "updatedAt": "2026-11-21T12:00:00.000Z"
+ },
+ {
+  "id": "utt-00",
+  "nodeType": "utterance",
+  "title": "others: cherubles",
+  "content": "the cherubles numbers for cherubles",
+  "updatedAt": "2026-11-24T12:00:00.000Z"
+ },
+ {
+  "id": "utt-01",
+  "nodeType": "utterance",
+  "title": "others: cherubles again",
+  "content": "cherubles cherubles",
+  "updatedAt": "2026-11-24T12:01:00.000Z"
+ },
+ {
+  "id": "utt-02",
+  "nodeType": "utterance",
+  "title": "others: more cherubles",
+  "content": "Cherubles matter",
+  "updatedAt": "2026-11-24T12:02:00.000Z"
+ }
+]

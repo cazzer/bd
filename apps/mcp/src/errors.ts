@@ -26,6 +26,9 @@ import {
   InvalidViewError,
   InvalidWorkItemError,
   InvalidInboxItemError,
+  InvalidMeetingContextError,
+  InvalidTranscriptCorrectionError,
+  InvalidVocabularySliceError,
   KnowledgeStoreError,
   LookupFailedError,
   MergeFailedError,
@@ -197,6 +200,17 @@ export function mapError(toolName: string, err: unknown): CallToolResult {
   // --- Views (brain_write of a view) ---
   if (err instanceof InvalidViewError) {
     return actionable(err, "Fix that field on the named item and retry; nothing from this call was persisted. renderer is one of graph, feed, code, timeline, board; filter is an object of brain_list options (nodeTypes, sourceSystems, updatedSince, where) without limit or cursor.");
+  }
+
+  // --- Transcription vocabulary (brain_correct_transcript, brain_set_meeting_context, brain_vocabulary, brain_write of those types) ---
+  if (err instanceof InvalidTranscriptCorrectionError) {
+    return actionable(err, "Nothing was persisted. utteranceId is an utterance node id (brain_transcript or brain_search returns them) whose text contains heard; heard and meant are 1-100 characters and differ.");
+  }
+  if (err instanceof InvalidMeetingContextError) {
+    return actionable(err, "Nothing was persisted. meetingId is the recorder's meeting id or the meeting's node id; attendees are [{email, name?}] (at most 100); speakers map a speaker label to {name, email?}; at least one of calendarTitle, attendees, speakers must remain.");
+  }
+  if (err instanceof InvalidVocabularySliceError) {
+    return actionable(err, "Fix that field and retry: meetingId is a UUID; maxTerms is 1-60; maxChars is 50-1000; attendees are [{email, name?}]; hints are at most 20 strings.");
   }
 
   // --- Event time (brain_write of any node) ---

@@ -39,6 +39,9 @@ export {
   InboxCardChangedError,
   InvalidViewError,
   InvalidEventTimeError,
+  InvalidVocabularySliceError,
+  InvalidTranscriptCorrectionError,
+  InvalidMeetingContextError,
 } from "./errors.js";
 
 // `asPgError`/`PgErrorLike` are re-exported (not just used internally) so
@@ -581,3 +584,65 @@ export {
   type WorkDecision,
   type WorkSignal,
 } from "./work-context.js";
+
+export {
+  collectTermKeys,
+  DEFAULT_TERM_THRESHOLDS,
+  extractTerms,
+  singularize,
+  TermAccumulator,
+  termKey,
+  type MinedTerm,
+  type TermKind,
+  type TermSource,
+  type TermThresholds,
+} from "./vocabulary-extract.js";
+
+export {
+  buildContextWords,
+  DEFAULT_SLICE_MAX_CHARS,
+  DEFAULT_SLICE_MAX_TERMS,
+  getVocabularySlice,
+  MAX_SLICE_HINT_LENGTH,
+  MAX_SLICE_HINTS,
+  MAX_SLICE_MAX_CHARS,
+  MAX_SLICE_MAX_TERMS,
+  MAX_SLICE_TITLE_LENGTH,
+  MIN_SLICE_MAX_CHARS,
+  mineVocabulary,
+  resolveVocabularySliceInput,
+  VOCABULARY_EXCLUDED_NODE_TYPES,
+  VOCABULARY_SOURCE_SYSTEM,
+  VOCABULARY_TERM_NODE_TYPE,
+  type MineVocabularyOptions,
+  type MineVocabularyResult,
+  type SliceTerm,
+  type SliceTier,
+  type VocabularySlice,
+  type VocabularySliceInput,
+  type VocabularySliceOptions,
+} from "./vocabulary.js";
+
+export {
+  correctTranscript,
+  CORRECTS_EDGE_TYPE,
+  MAX_CORRECTION_TEXT_LENGTH,
+  normalizeTranscriptCorrectionMetadata,
+  TRANSCRIPT_CORRECTION_NODE_TYPE,
+  type CorrectTranscriptInput,
+  type CorrectTranscriptResult,
+} from "./transcript-corrections.js";
+
+export {
+  MAX_ATTENDEES,
+  MAX_CALENDAR_TITLE_LENGTH,
+  MAX_SPEAKERS,
+  MEETING_CONTEXT_NODE_TYPE,
+  normalizeMeetingContextMetadata,
+  resolveRecorderMeeting,
+  setMeetingContext,
+  type Attendee,
+  type SetMeetingContextInput,
+  type SetMeetingContextResult,
+  type SpeakerName,
+} from "./meeting-context.js";
