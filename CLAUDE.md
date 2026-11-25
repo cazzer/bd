@@ -11,6 +11,7 @@ Work is tracked in breakdown itself, as `work_item` nodes (contract: `packages/c
 - Order and hierarchy: `brain_link` with `blocks` (source must close before target can be worked) or `child_of` (source is a child of target).
 - Change status, priority or assignee with `brain_update_work_item`, never by re-sending the node. Close with a `closed_reason`.
 - Don't use TodoWrite, TaskCreate or markdown TODO lists for project work.
+- Work items are per machine. Breakdown is developed on more than one laptop, each with its own database and its own feature focus; git and OpenSpec are the only shared surface. An OpenSpec change with no work item in this machine's brain is being driven from another machine: leave it alone unless asked.
 
 ## Session Completion
 
