@@ -479,7 +479,8 @@ export const transcriptTool: ToolDef<typeof transcriptSchema> = {
   name: "brain_transcript",
   description:
     "Read a live or past meeting transcript written by the breakdown recorder: the meeting (id, title, mode call|solo, status recording|ended, occurred_at, ended_at) and its " +
-    "utterances in spoken order (speaker — 'me' is the person running the recorder, 'others' is everyone on the call — plus stream, text, occurred_at, ended_at, and final: " +
+    "utterances in spoken order (speaker — 'me' is the person running the recorder; on the call side each voice is 'speaker-1', 'speaker-2', … numbered in the order first heard and stable " +
+    "for the meeting, or 'others' when no voice label was available (older meetings, or before the speaker model loaded) — plus stream, text, occurred_at, ended_at, and final: " +
     "false means the segment is still being spoken and its text may change). With no meetingId it reads the meeting that started most recently. Without a cursor it returns " +
     "the newest utterances (up to limit, default " + DEFAULT_TRANSCRIPT_LIMIT + "). To follow a live meeting, pass back the returned cursor on each call: you then receive only " +
     "utterances created or changed since your last call (a partial that became final comes back with its final text). Find older meetings with brain_list nodeTypes [\"meeting\"].",

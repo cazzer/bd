@@ -36,7 +36,7 @@ public enum IngestPayload {
         let utteranceObjects: [[String: Any]] = utterances.map { u in
             [
                 "key": u.key,
-                "speaker": u.stream.speaker,
+                "speaker": u.speaker,
                 "stream": u.stream.rawValue,
                 "text": u.text,
                 "occurred_at": timestamp(u.occurredAt),

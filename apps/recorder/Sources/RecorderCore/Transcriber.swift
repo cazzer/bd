@@ -20,8 +20,9 @@ public enum AudioStream: String, Sendable, Codable, CaseIterable {
     case mic
     case system
 
-    /// The contract's `speaker` label for this stream in v1: the person
-    /// running the recorder is `me`, everyone on the call is `others`.
+    /// The default `speaker` label for this stream: the person running the
+    /// recorder is `me`; system audio is `others` until a diarizer labels
+    /// each voice `speaker-<n>` (add-speaker-diarization).
     public var speaker: String {
         switch self {
         case .mic: "me"

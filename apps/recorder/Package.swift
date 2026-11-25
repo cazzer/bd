@@ -16,6 +16,9 @@ let package = Package(
     platforms: [.macOS("26.0")],
     dependencies: [
         .package(url: "https://github.com/argmaxinc/WhisperKit.git", exact: "1.1.1"),
+        // Speaker diarization (add-speaker-diarization). Apache-2.0, no
+        // transitive dependencies; only the app target links it.
+        .package(url: "https://github.com/FluidInference/FluidAudio.git", exact: "0.18.4"),
     ],
     targets: [
         .target(name: "RecorderCore"),
@@ -24,6 +27,7 @@ let package = Package(
             dependencies: [
                 "RecorderCore",
                 .product(name: "WhisperKit", package: "WhisperKit"),
+                .product(name: "FluidAudio", package: "FluidAudio"),
             ]
         ),
         .testTarget(name: "RecorderCoreTests", dependencies: ["RecorderCore"]),

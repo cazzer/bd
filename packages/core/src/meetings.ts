@@ -11,6 +11,12 @@
 //              content = the text; title = '<speaker>: <first 80 chars>'
 //              metadata { speaker, stream: mic|system, occurred_at,
 //                         ended_at?, final: boolean }
+//              speaker is free text to the store. The recorder writes
+//              'me' on mic, and on system 'speaker-<n>' (one label per
+//              voice, numbered from 1 in first-heard order, stable for the
+//              meeting) or 'others' when no voice label was available
+//              (add-speaker-diarization). A final may carry a different
+//              speaker than its partial; the upsert updates it and the title.
 //              one `child_of` edge utterance -> meeting, same source system
 //
 // The wire format the recorder posts (`RecorderBatch`) uses the metadata's

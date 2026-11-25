@@ -19,10 +19,13 @@ public struct PendingUtterance: Sendable, Equatable {
     public var occurredAt: Date
     public var endedAt: Date
     public var final: Bool
+    /// The contract's `speaker`: `me` on the mic; `speaker-<n>` or `others` on system audio.
+    public var speaker: String
 
-    public init(key: String, stream: AudioStream, text: String, occurredAt: Date, endedAt: Date, final: Bool) {
+    public init(key: String, stream: AudioStream, text: String, occurredAt: Date, endedAt: Date, final: Bool, speaker: String? = nil) {
         self.key = key
         self.stream = stream
+        self.speaker = speaker ?? stream.speaker
         self.text = text
         self.occurredAt = occurredAt
         self.endedAt = endedAt

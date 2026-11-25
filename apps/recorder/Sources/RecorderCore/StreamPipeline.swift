@@ -12,16 +12,46 @@
 // A final that transcribes to nothing (or fails) falls back to the chunk's
 // last partial text, so a segment that was shown as partial is always
 // closed; a chunk that never produced text is dropped.
+//
+// `PipelineHooks` (add-speaker-diarization) let a call attach a speaker
+// labeller (system audio) and the echo filter (both streams) without the
+// pipeline knowing about either. With no hooks it behaves as before:
+// every line takes its stream's default speaker.
 
 import Foundation
 
+public struct PipelineHooks: Sendable {
+    /// The speaker for a line over a chunk's sample range; `final` is
+    /// false for a partial. Nil hook: the stream's default speaker.
+    public var speaker: (@Sendable (_ range: Range<Int>, _ final: Bool) async -> String)?
+    /// Whether a finished line may be delivered. Nil hook: always.
+    public var admit: (@Sendable (PendingUtterance) async -> Bool)?
+    /// A final was queued for transcription (key, chunk start time).
+    public var finalQueued: (@Sendable (String, Date) async -> Void)?
+    /// A final was delivered or dropped.
+    public var finalSettled: (@Sendable (String) async -> Void)?
+
+    public init(
+        speaker: (@Sendable (Range<Int>, Bool) async -> String)? = nil,
+        admit: (@Sendable (PendingUtterance) async -> Bool)? = nil,
+        finalQueued: (@Sendable (String, Date) async -> Void)? = nil,
+        finalSettled: (@Sendable (String) async -> Void)? = nil
+    ) {
+        self.speaker = speaker
+        self.admit = admit
+        self.finalQueued = finalQueued
+        self.finalSettled = finalSettled
+    }
+}
+
 public actor StreamPipeline {
     public let stream: AudioStream
-    private let streamStart: Date
+    public private(set) var streamStart: Date
     private let sampleRate: Double
     private let engine: @Sendable () async -> any Transcriber
     private let sink: @Sendable (PendingUtterance) async -> Void
     private let onError: @Sendable (String) -> Void
+    private let hooks: PipelineHooks
 
     private var queue: [ChunkEvent] = []
     private var running = false
@@ -34,8 +64,10 @@ public actor StreamPipeline {
         sampleRate: Double = transcriptionSampleRate,
         engine: @escaping @Sendable () async -> any Transcriber,
         sink: @escaping @Sendable (PendingUtterance) async -> Void,
-        onError: @escaping @Sendable (String) -> Void = { _ in }
+        onError: @escaping @Sendable (String) -> Void = { _ in },
+        hooks: PipelineHooks = PipelineHooks()
     ) {
+        self.hooks = hooks
         self.stream = stream
         self.streamStart = streamStart
         self.sampleRate = sampleRate
@@ -44,8 +76,24 @@ public actor StreamPipeline {
         self.onError = onError
     }
 
-    public func handle(_ events: [ChunkEvent]) {
-        for event in events { enqueue(event) }
+    /// Moves the stream's clock (decision 7): wall-clock time of sample 0.
+    /// Called before the first event, once capture has actually started.
+    public func anchor(at start: Date) {
+        streamStart = start
+    }
+
+    /// Wall-clock time of a stream sample offset.
+    public func time(ofSample offset: Int) -> Date {
+        streamStart.addingTimeInterval(Double(offset) / sampleRate)
+    }
+
+    public func handle(_ events: [ChunkEvent]) async {
+        for event in events {
+            enqueue(event)
+            if event.isFinal, let queued = hooks.finalQueued {
+                await queued(event.snapshot.key, time(ofSample: event.snapshot.startSample))
+            }
+        }
         if !running && !queue.isEmpty {
             running = true
             Task { await self.drain() }
@@ -86,19 +134,28 @@ public actor StreamPipeline {
         }
         if event.isFinal {
             let fallback = lastPartialText.removeValue(forKey: snap.key)
-            guard let finalText = text ?? fallback else { return }
+            guard let finalText = text ?? fallback else {
+                await hooks.finalSettled?(snap.key)
+                return
+            }
             text = finalText
         } else {
             guard let partialText = text else { return }
             lastPartialText[snap.key] = partialText
         }
-        await sink(PendingUtterance(
+        let range = snap.startSample..<snap.endSample
+        let speaker = await hooks.speaker?(range, event.isFinal) ?? stream.speaker
+        let utterance = PendingUtterance(
             key: snap.key,
             stream: stream,
             text: text!,
-            occurredAt: streamStart.addingTimeInterval(Double(snap.startSample) / sampleRate),
-            endedAt: streamStart.addingTimeInterval(Double(snap.endSample) / sampleRate),
-            final: event.isFinal
-        ))
+            occurredAt: time(ofSample: snap.startSample),
+            endedAt: time(ofSample: snap.endSample),
+            final: event.isFinal,
+            speaker: speaker
+        )
+        let admitted = await hooks.admit?(utterance) ?? true
+        if admitted { await sink(utterance) }
+        if event.isFinal { await hooks.finalSettled?(snap.key) }
     }
 }

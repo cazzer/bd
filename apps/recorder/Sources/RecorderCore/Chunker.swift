@@ -74,6 +74,12 @@ public final class Chunker {
         self.config = config
     }
 
+    /// Sample offset where the open chunk starts, or nil when none is open.
+    public var openChunkStart: Int? { open?.start }
+
+    /// Samples consumed so far (the next sample's offset), pending frame excluded.
+    public var consumedSamples: Int { consumed }
+
     /// Feeds samples; returns any partials and finals they complete, in order.
     public func append(_ samples: [Float]) -> [ChunkEvent] {
         var events: [ChunkEvent] = []

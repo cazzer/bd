@@ -1,8 +1,5 @@
-// One recording: per-stream capture → chunker → pipeline → deliverer.
-// Samples flow through an AsyncStream per stream so they reach the chunker
-// in capture order; each stream's chunker lives inside its own consumer
-// task. Shared by the menu (live capture) and file mode (a file fed as one
-// stream).
+// One recording: per-stream capture → StreamRunner (RecorderCore) →
+// pipeline → deliverer. Shared by the menu (live capture) and file mode.
 
 import Foundation
 import RecorderCore
@@ -12,33 +9,65 @@ struct Paths {
         .appendingPathComponent("Breakdown Recorder", isDirectory: true)
     static let models = support.appendingPathComponent("models", isDirectory: true)
     static let vocabulary = support.appendingPathComponent("vocabulary.json")
+    static let settings = support.appendingPathComponent("settings.json")
 }
 
-/// Feeds one stream's samples, in order, through a chunker into a pipeline.
-final class StreamRunner: Sendable {
-    let stream: AudioStream
-    let continuation: AsyncStream<[Float]>.Continuation
-    private let consumer: Task<Void, Never>
+/// One meeting's streams wired together (add-speaker-diarization): a
+/// pipeline and runner per stream; on system audio, a diarization feed and
+/// speaker timeline when a diarizer provider is given; in a call with both
+/// streams, one echo filter between them. Shared by the menu and replay.
+struct MeetingWiring {
+    let runners: [AudioStream: StreamRunner]
+    let echo: EchoFilter?
+    let timeline: SpeakerTimeline?
 
-    init(stream: AudioStream, pipeline: StreamPipeline, chunkerConfig: ChunkerConfig = ChunkerConfig()) {
-        self.stream = stream
-        let (samples, continuation) = AsyncStream<[Float]>.makeStream(bufferingPolicy: .unbounded)
-        self.continuation = continuation
-        consumer = Task {
-            let chunker = Chunker(stream: stream, config: chunkerConfig)
-            for await batch in samples {
-                let events = chunker.append(batch)
-                if !events.isEmpty { await pipeline.handle(events) }
+    init(
+        streams: [AudioStream],
+        startedAt: Date,
+        clock: StreamClock,
+        engine: @escaping @Sendable () async -> any Transcriber,
+        diarizers: DiarizerProvider?,
+        sink: @escaping @Sendable (PendingUtterance) async -> Void,
+        onError: @escaping @Sendable (String) -> Void
+    ) {
+        let echo: EchoFilter? = streams.contains(.mic) && streams.contains(.system) ? EchoFilter() : nil
+        let timeline: SpeakerTimeline? = streams.contains(.system) && diarizers != nil ? SpeakerTimeline() : nil
+        var runners: [AudioStream: StreamRunner] = [:]
+        for stream in streams {
+            var hooks = PipelineHooks()
+            var feed: DiarizationFeed?
+            var onOpen: (@Sendable (Date?) async -> Void)?
+            switch stream {
+            case .system:
+                if let timeline, let diarizers {
+                    hooks.speaker = { range, final in await timeline.speaker(for: range, final: final) }
+                    feed = DiarizationFeed(timeline: timeline, provider: { await diarizers.makeSession() }, onError: onError)
+                }
+                if let echo {
+                    hooks.admit = { u in
+                        await echo.systemLine(u)
+                        return true
+                    }
+                    hooks.finalQueued = { key, start in await echo.systemFinalQueued(key: key, start: start) }
+                    hooks.finalSettled = { key in await echo.systemFinalSettled(key: key) }
+                    onOpen = { since in await echo.systemChunkOpen(since: since) }
+                }
+            case .mic:
+                if let echo { hooks.admit = { u in await echo.admit(u) } }
             }
-            await pipeline.handle(chunker.flush())
-            await pipeline.waitUntilIdle()
+            let pipeline = StreamPipeline(stream: stream, streamStart: startedAt, engine: engine, sink: sink, onError: onError, hooks: hooks)
+            runners[stream] = StreamRunner(stream: stream, pipeline: pipeline, clock: clock, diarization: feed, onOpenChunk: onOpen)
         }
+        self.runners = runners
+        self.echo = echo
+        self.timeline = timeline
     }
 
-    /// Ends input and waits until every chunk has been transcribed and handed on.
+    /// Ends every stream together (a mic final may be waiting on the system side).
     func finish() async {
-        continuation.finish()
-        await consumer.value
+        await withTaskGroup(of: Void.self) { group in
+            for runner in runners.values { group.addTask { await runner.finish() } }
+        }
     }
 }
 

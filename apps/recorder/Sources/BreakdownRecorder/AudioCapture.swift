@@ -21,6 +21,8 @@ final class Resampler: @unchecked Sendable {
         guard let c = AVAudioConverter(from: source, to: target) else {
             throw RecorderError("cannot convert audio from \(source) to 16 kHz mono")
         }
+        // Voice processing can hand the mic over as several channels; mix them down.
+        c.downmix = true
         converter = c
     }
 
@@ -56,11 +58,49 @@ protocol AudioSource: AnyObject {
     func stop()
 }
 
+/// The microphone. In a call, macOS voice processing (echo cancellation)
+/// can be enabled on the input (add-speaker-diarization, design.md
+/// decision 5), with other-audio ducking at its minimum so the call does
+/// not get quieter. If voice processing cannot be enabled or the engine
+/// will not start with it (known trouble with some device combinations),
+/// the mic is captured without it and `onNotice` says so.
 final class MicCapture: AudioSource {
-    private let engine = AVAudioEngine()
+    private var engine = AVAudioEngine()
+    private let voiceProcessing: Bool
+    private let onNotice: @Sendable (String) -> Void
+
+    init(voiceProcessing: Bool = false, onNotice: @escaping @Sendable (String) -> Void = { _ in }) {
+        self.voiceProcessing = voiceProcessing
+        self.onNotice = onNotice
+    }
 
     func start(_ continuation: AsyncStream<[Float]>.Continuation) throws {
+        if voiceProcessing {
+            do {
+                try startEngine(continuation, voiceProcessing: true)
+                onNotice("mic: voice processing on")
+                return
+            } catch {
+                engine.inputNode.removeTap(onBus: 0)
+                engine.stop()
+                engine = AVAudioEngine()
+                onNotice("mic: voice processing unavailable (\(error.localizedDescription)); recording without it")
+            }
+        }
+        try startEngine(continuation, voiceProcessing: false)
+    }
+
+    private func startEngine(_ continuation: AsyncStream<[Float]>.Continuation, voiceProcessing: Bool) throws {
         let input = engine.inputNode
+        if voiceProcessing {
+            try input.setVoiceProcessingEnabled(true)
+            input.voiceProcessingOtherAudioDuckingConfiguration = AVAudioVoiceProcessingOtherAudioDuckingConfiguration(
+                enableAdvancedDucking: false, duckingLevel: .min
+            )
+            // Voice processing pairs input with output; the recorder plays
+            // nothing, so keep the (empty) output path silent.
+            engine.mainMixerNode.outputVolume = 0
+        }
         let format = input.outputFormat(forBus: 0)
         guard format.sampleRate > 0 else { throw RecorderError("no microphone input is available") }
         let resampler = try Resampler(from: format)

@@ -12,6 +12,7 @@ final class RecorderController: NSObject, NSApplicationDelegate {
     private let menu = NSMenu()
     private let stateLine = NSMenuItem(title: "Idle", action: nil, keyEquivalent: "")
     private let engineLine = NSMenuItem(title: "Engine: starting…", action: nil, keyEquivalent: "")
+    private let speakersLine = NSMenuItem(title: "Speakers: starting…", action: nil, keyEquivalent: "")
     private let deliveryLine = NSMenuItem(title: "Brain: nothing sent yet", action: nil, keyEquivalent: "")
     private var startCall: NSMenuItem!
     private var startSolo: NSMenuItem!
@@ -19,10 +20,12 @@ final class RecorderController: NSObject, NSApplicationDelegate {
 
     private let ingest: IngestClient
     private var engines: EngineProvider!
+    private var diarizers: DiarizerProvider!
+    private var settings = RecorderSettings()
     private var vocabulary: [String] = Vocabulary.defaults
 
     private var deliverer: Deliverer?
-    private var runners: [StreamRunner] = []
+    private var wiring: MeetingWiring?
     private var sources: [AudioSource] = []
     private var meeting: MeetingState?
     private var ticker: Timer?
@@ -40,9 +43,15 @@ final class RecorderController: NSObject, NSApplicationDelegate {
         engines = EngineProvider(modelBase: Paths.models, vocabulary: vocabulary) { [weak self] name in
             Task { @MainActor in self?.engineLine.title = "Engine: \(name)" }
         }
+        settings = RecorderSettings.load(from: Paths.settings)
+        let choice = DiarizerChoice(rawValue: settings.diarizer ?? "") ?? .sortformer
+        diarizers = DiarizerProvider(choice: choice, modelBase: Paths.models) { [weak self] line in
+            Task { @MainActor in self?.speakersLine.title = line }
+        }
         buildMenu()
         setIcon(recording: false)
         Task { await engines.startLoadingWhisper() }
+        Task { await diarizers.startLoading() }
         Task {
             await closeCrashedMeeting()
             // `--autostart solo|call`: start recording at launch, for scripted
@@ -80,7 +89,7 @@ final class RecorderController: NSObject, NSApplicationDelegate {
     // MARK: Menu
 
     private func buildMenu() {
-        for line in [stateLine, engineLine, deliveryLine] {
+        for line in [stateLine, engineLine, speakersLine, deliveryLine] {
             line.isEnabled = false
             menu.addItem(line)
         }
@@ -147,32 +156,35 @@ final class RecorderController: NSObject, NSApplicationDelegate {
             Task { @MainActor in self?.show(status) }
         }
         let engines = self.engines!
-        var runners: [StreamRunner] = []
+        let wiring = MeetingWiring(
+            streams: mode.streams,
+            startedAt: startedAt,
+            clock: .firstSamples,
+            engine: { await engines.current() },
+            diarizers: diarizers,
+            sink: { await deliverer.submit($0) },
+            onError: { message in NSLog("[recorder] %@", message) }
+        )
+        let voiceProcessing = mode == .call && (settings.voiceProcessing ?? true)
+            && !CommandLine.arguments.contains("--no-voice-processing")
         var sources: [AudioSource] = []
         do {
             for stream in mode.streams {
-                let pipeline = StreamPipeline(
-                    stream: stream,
-                    streamStart: Date(),
-                    engine: { await engines.current() },
-                    sink: { await deliverer.submit($0) },
-                    onError: { message in NSLog("[recorder] %@", message) }
-                )
-                let runner = StreamRunner(stream: stream, pipeline: pipeline)
-                let source: AudioSource = stream == .mic ? MicCapture() : SystemAudioCapture()
-                try source.start(runner.continuation)
-                runners.append(runner)
+                let source: AudioSource = stream == .mic
+                    ? MicCapture(voiceProcessing: voiceProcessing) { message in NSLog("[recorder] %@", message) }
+                    : SystemAudioCapture()
+                try source.start(wiring.runners[stream]!.continuation)
                 sources.append(source)
             }
         } catch {
             for s in sources { s.stop() }
-            for r in runners { await r.finish() }
+            await wiring.finish()
             stateLine.title = "Could not start: \(error.localizedDescription)"
             return
         }
         meeting = state
         self.deliverer = deliverer
-        self.runners = runners
+        self.wiring = wiring
         self.sources = sources
         OpenMeetingRecord(id: state.id, title: state.title, mode: mode.rawValue, startedAt: startedAt, lastActivityAt: startedAt).save()
         await deliverer.start()
@@ -193,7 +205,10 @@ final class RecorderController: NSObject, NSApplicationDelegate {
         setIcon(recording: false)
         ticker?.invalidate()
         stateLine.title = "Finishing transcription…"
-        for r in runners { await r.finish() }
+        await wiring?.finish()
+        if let dropped = await wiring?.echo?.dropped.count, dropped > 0 {
+            NSLog("[recorder] echo suppression dropped %d mic line(s)", dropped)
+        }
         await deliverer.end(at: Date())
         let delivered = await deliverer.drain(timeout: 60)
         stateLine.title = delivered ? "Saved \(meeting.title)" : "Stopped; some text is still unsent (brain server unreachable)"
@@ -201,7 +216,7 @@ final class RecorderController: NSObject, NSApplicationDelegate {
         if delivered { OpenMeetingRecord.clear() }
         self.meeting = nil
         self.deliverer = nil
-        runners = []
+        wiring = nil
         sources = []
         stopping = false
         refreshControls()

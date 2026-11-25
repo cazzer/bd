@@ -119,6 +119,16 @@ describe("writeRecorderBatch", () => {
     expect(node).toMatchObject({ content: "So the plan is simple.", metadata: { final: true } });
   });
 
+  it("a final may settle a different speaker than its partial, and the title follows", async () => {
+    const id = randomUUID();
+    await writeRecorderBatch(db, batch(id, [utt("system-0", "we ship on", false, 1, "speaker-1")]), opts);
+    const fin = await writeRecorderBatch(db, batch(id, [utt("system-0", "We ship on Friday.", true, 1, "speaker-2")]), opts);
+    const node = await nodeByExt(utteranceExternalId(id, "system-0"));
+    expect(node).toMatchObject({ title: "speaker-2: We ship on Friday.", metadata: { speaker: "speaker-2", stream: "system", final: true } });
+    const t = await getTranscript(db, { meetingId: fin.meetingId });
+    expect(t.utterances.map((u) => u.speaker)).toEqual(["speaker-2"]);
+  });
+
   it("an invalid utterance rejects the whole batch with nothing stored", async () => {
     const id = randomUUID();
     await expect(

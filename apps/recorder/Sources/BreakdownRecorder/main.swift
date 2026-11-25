@@ -18,7 +18,7 @@ func ingestURL() -> URL {
 
 let client = IngestClient(url: ingestURL())
 
-if arguments.contains("--replay") || arguments.contains("--transcribe-file") {
+if ["--replay", "--transcribe-file", "--replay-mic", "--replay-system"].contains(where: arguments.contains) {
     exit(await FileMode.run(arguments, ingest: client))
 }
 
