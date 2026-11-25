@@ -19,6 +19,8 @@
 //      → 403, before any route;
 //   2. a declared body over MAX_BODY_BYTES → 413;
 //   3. GET /healthz → 200 or 503 (no session, never writes);
+//   3a. POST /ingest/recorder → the live recorder's batch write
+//      (recorder-ingest.ts), body capped at MAX_RECORDER_BODY_BYTES;
 //   4. /mcp with a method other than GET/POST/DELETE → 405;
 //   5. a POST body is read here, capped at MAX_BODY_BYTES (413), parsed
 //      (400 on bad JSON), and handed to the SDK as parsedBody;
@@ -52,6 +54,7 @@ import type { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import type { Database } from "@breakdown/db";
 import type { LoopbackHost } from "./http-config.js";
+import { answerRecorderIngest, MAX_RECORDER_BODY_BYTES, RECORDER_INGEST_PATH } from "./recorder-ingest.js";
 import { isAllowedRequest, isLoopbackAddress } from "./request-guard.js";
 import { createServer } from "./server.js";
 import { describeConnectionError, type Pool } from "./startup.js";
@@ -197,6 +200,8 @@ export interface StartHttpServerOptions {
   /** 0 asks the OS for an ephemeral port. */
   port: number;
   host: LoopbackHost;
+  /** Tests only: the source system recorder batches are written under. Default `recorder`. */
+  recorderSourceSystem?: string;
 }
 
 export interface RunningHttpServer {
@@ -277,7 +282,7 @@ function track(set: Set<ServerResponse>, res: ServerResponse): void {
   res.once("close", () => set.delete(res));
 }
 
-/** Listens on host:port and serves /mcp and /healthz; rejects if the listen fails (EADDRINUSE included) or the bound address is not loopback. */
+/** Listens on host:port and serves /mcp, /healthz, and /ingest/recorder; rejects if the listen fails (EADDRINUSE included) or the bound address is not loopback. */
 export async function startHttpServer(options: StartHttpServerOptions): Promise<RunningHttpServer> {
   const { db, readOnly, target } = options;
   const registry = createSessionRegistry<Session>({ maxSessions: MAX_SESSIONS, idleLimitMs: IDLE_LIMIT_MS, now: () => performance.now() });
@@ -356,6 +361,27 @@ export async function startHttpServer(options: StartHttpServerOptions): Promise<
       const result = await probe();
       if (result.ok) sendJson(res, 200, { ready: true, readOnly, database: target });
       else sendJson(res, 503, { ready: false, readOnly, database: target, error: result.error });
+      return;
+    }
+
+    if (pathname === RECORDER_INGEST_PATH) {
+      if (method !== "POST") {
+        sendJson(res, 405, { error: "method not allowed" }, { allow: "POST" });
+        return;
+      }
+      const body = await readBody(req, MAX_RECORDER_BODY_BYTES);
+      if (body === undefined) {
+        req.resume();
+        res.once("finish", () => setTimeout(() => req.socket.destroy(), TOO_LARGE_LINGER_MS).unref());
+        sendJson(res, 413, { error: `request body exceeds ${MAX_RECORDER_BODY_BYTES} bytes` }, { connection: "close" });
+        return;
+      }
+      const answer = await answerRecorderIngest(body, {
+        db,
+        readOnly,
+        ...(options.recorderSourceSystem === undefined ? {} : { sourceSystem: options.recorderSourceSystem }),
+      });
+      sendJson(res, answer.status, answer.body);
       return;
     }
 

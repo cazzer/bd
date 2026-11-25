@@ -24,6 +24,7 @@ import {
   InvalidNodeInputError,
   InvalidRetrievalOptionError,
   InvalidViewError,
+  InvalidTranscriptQueryError,
   InvalidWorkItemError,
   InvalidInboxItemError,
   KnowledgeStoreError,
@@ -195,6 +196,16 @@ export function mapError(toolName: string, err: unknown): CallToolResult {
   }
 
   // --- Views (brain_write of a view) ---
+  if (err instanceof InvalidTranscriptQueryError) {
+    return actionable(
+      err,
+      err.field === "meetingId"
+        ? "Omit meetingId to read the latest meeting, or brain_list with nodeTypes [\"meeting\"] to find one, then retry."
+        : err.field === "cursor"
+          ? "Pass a cursor exactly as a previous brain_transcript answer returned it, or omit it to read the latest utterances."
+          : "Fix that argument and retry.",
+    );
+  }
   if (err instanceof InvalidViewError) {
     return actionable(err, "Fix that field on the named item and retry; nothing from this call was persisted. renderer is one of graph, feed, code, timeline, board; filter is an object of brain_list options (nodeTypes, sourceSystems, updatedSince, where) without limit or cursor.");
   }

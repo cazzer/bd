@@ -619,3 +619,28 @@ export class NotAnInboxItemError extends KnowledgeStoreError {
     super(`node ${nodeId} is not an inbox item: its node_type is ${JSON.stringify(nodeType)}, not "inbox_item"`);
   }
 }
+
+// --- Meeting transcripts (add-meeting-recorder) ------------------------------
+
+/** A recorder batch breaks the meeting/utterance contract (meetings.ts). `item` is `meeting` or `utterances[i]`. */
+export class InvalidRecorderBatchError extends KnowledgeStoreError {
+  constructor(
+    readonly item: string,
+    readonly field: string,
+    readonly value: unknown,
+    reason: string,
+  ) {
+    super(`invalid recorder batch: ${item}.${field} (got ${JSON.stringify(value)?.slice(0, 120)}) ${reason}`);
+  }
+}
+
+/** A transcript read named something that cannot be read (meetings.ts). `field` is `meetingId`, `cursor`, or `limit`. */
+export class InvalidTranscriptQueryError extends KnowledgeStoreError {
+  constructor(
+    readonly field: string,
+    readonly value: unknown,
+    reason: string,
+  ) {
+    super(`invalid transcript query: ${field} (got ${JSON.stringify(value)?.slice(0, 120)}) ${reason}`);
+  }
+}

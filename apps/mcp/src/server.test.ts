@@ -11,7 +11,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import type { EdgeInput, IngestRunHandle, NodeInput } from "@breakdown/core";
-import { closeIngestRun, mergeNodes, openIngestRun, resolveDefaultViews, upsertEdges, upsertNodes } from "@breakdown/core";
+import { closeIngestRun, mergeNodes, openIngestRun, resolveDefaultViews, upsertEdges, upsertNodes, writeRecorderBatch } from "@breakdown/core";
 import { createDb, createPool, edges, ingestRuns, nodes, resolveDatabaseUrl, type Database } from "@breakdown/db";
 import { createServer, type CreateServerOptions } from "./server.js";
 
@@ -137,7 +137,7 @@ describe("tool listing", () => {
     const { client } = await connectClient();
     const { tools } = await client.listTools();
     const names = tools.map((t) => t.name).sort();
-    expect(names).toEqual(["brain_get", "brain_history", "brain_link", "brain_list", "brain_map", "brain_merge", "brain_neighbors", "brain_ready", "brain_search", "brain_update_work_item", "brain_write"]);
+    expect(names).toEqual(["brain_get", "brain_history", "brain_link", "brain_list", "brain_map", "brain_merge", "brain_neighbors", "brain_ready", "brain_search", "brain_transcript", "brain_update_work_item", "brain_write"]);
     for (const tool of tools) {
       expect(tool.inputSchema.type).toBe("object");
     }
@@ -675,7 +675,7 @@ describe("read-only mode", () => {
     const { client } = await connectClient({ readOnly: true });
     const { tools } = await client.listTools();
     const names = tools.map((t) => t.name).sort();
-    expect(names).toEqual(["brain_get", "brain_history", "brain_list", "brain_map", "brain_neighbors", "brain_ready", "brain_search"]);
+    expect(names).toEqual(["brain_get", "brain_history", "brain_list", "brain_map", "brain_neighbors", "brain_ready", "brain_search", "brain_transcript"]);
   });
 
   it("refuses brain_write with an explanatory error and persists nothing", async () => {
@@ -950,6 +950,81 @@ describe("brain_ready", () => {
     expect(report.blocked[0]).toMatchObject({ externalId: "D", openBlockerIds: [m.get("C")], inCycle: false });
     expect(report.cycleMemberIds).toEqual([]);
     expect(report.truncated).toBe(false);
+  });
+});
+
+describe("brain_transcript", () => {
+  async function recordMeeting(src: string, count: number, textOf: (i: number) => string = (i) => `utterance number ${i}`) {
+    usedSourceSystems.push(src);
+    const id = randomUUID();
+    const utterances = Array.from({ length: count }, (_, i) => {
+      const at = new Date(Date.UTC(2001, 1, 3, 10, 0, i)).toISOString();
+      return { key: `mic-${i}`, speaker: i % 2 === 0 ? "me" : "others", stream: i % 2 === 0 ? "mic" : "system", text: textOf(i), occurred_at: at, final: true };
+    });
+    const result = await writeRecorderBatch(db, { meeting: { id, mode: "call", status: "recording", occurred_at: "2001-02-03T10:00:00Z" }, utterances }, { sourceSystem: src });
+    return { externalUuid: id, meetingId: result.meetingId };
+  }
+
+  it("reads a meeting's utterances in spoken order, then only what changed since the cursor, in read-only mode (spec: polling for new speech)", async () => {
+    const src = `mcp-rec-${uniqueSuffix()}`;
+    const { externalUuid, meetingId } = await recordMeeting(src, 3);
+    const { client } = await connectClient({ readOnly: true });
+
+    const first = parseText(await client.callTool({ name: "brain_transcript", arguments: { meetingId } }));
+    expect(first.meeting).toMatchObject({ id: meetingId, mode: "call", status: "recording" });
+    expect(first.utterances.map((u: any) => [u.speaker, u.text])).toEqual([
+      ["me", "utterance number 0"],
+      ["others", "utterance number 1"],
+      ["me", "utterance number 2"],
+    ]);
+    expect(first.hasMore).toBe(false);
+
+    await writeRecorderBatch(
+      db,
+      {
+        meeting: { id: externalUuid, mode: "call", status: "recording", occurred_at: "2001-02-03T10:00:00Z" },
+        utterances: [{ key: "mic-3", speaker: "me", stream: "mic", text: "a new thought", occurred_at: "2001-02-03T10:00:09Z", final: false }],
+      },
+      { sourceSystem: src },
+    );
+    const next = parseText(await client.callTool({ name: "brain_transcript", arguments: { meetingId, cursor: first.cursor } }));
+    expect(next.utterances.map((u: any) => [u.text, u.final])).toEqual([["a new thought", false]]);
+  });
+
+  it("drops the oldest utterances, not the newest, when a tail overflows the budget, and pages a changed-since read instead of dropping", async () => {
+    const src = `mcp-rec-${uniqueSuffix()}`;
+    const { meetingId } = await recordMeeting(src, 30, (i) => `utterance number ${i} ${"words ".repeat(40)}`);
+    const { client } = await connectClient({ readOnly: true, responseCharBudget: 4_000 });
+
+    const tail = parseText(await client.callTool({ name: "brain_transcript", arguments: { meetingId } }));
+    expect(tail.utterances.length).toBeLessThan(30);
+    expect(tail.utterances.at(-1).text).toMatch(/^utterance number 29 /);
+    expect(tail.hasMore).toBe(true);
+
+    // A tail's cursor is past everything, so page the changed-since read from the start of time.
+    const seen = new Set<string>();
+    let cursor = Buffer.from(JSON.stringify({ u: "1970-01-01T00:00:00.000000Z", i: "00000000-0000-0000-0000-000000000000" })).toString("base64url");
+    for (let calls = 0; calls < 30; calls++) {
+      const page = parseText(await client.callTool({ name: "brain_transcript", arguments: { meetingId, cursor } }));
+      expect(page.truncated).toBe(false);
+      for (const u of page.utterances) seen.add(u.text);
+      cursor = page.cursor;
+      if (!page.hasMore) break;
+    }
+    expect(seen.size).toBe(30);
+  });
+
+  it("names meetingId for a non-meeting node and cursor for a malformed cursor", async () => {
+    const src = `mcp-rec-${uniqueSuffix()}`;
+    await recordMeeting(src, 1);
+    const [utterance] = await db.select().from(nodes).where(and(eq(nodes.sourceSystem, src), eq(nodes.nodeType, "utterance")));
+    const { client } = await connectClient({ readOnly: true });
+    const raw: any = await client.callTool({ name: "brain_transcript", arguments: { meetingId: utterance!.id } });
+    expect(raw.isError).toBe(true);
+    expect(firstText(raw)).toMatch(/meetingId/);
+    const bad: any = await client.callTool({ name: "brain_transcript", arguments: { cursor: "garbage" } });
+    expect(bad.isError).toBe(true);
+    expect(firstText(bad)).toMatch(/cursor/);
   });
 });
 
