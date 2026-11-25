@@ -43,7 +43,7 @@ Diarization runs on this Mac with [FluidAudio](https://github.com/FluidInference
 |---|---|---|---|
 | `sortformer` | Sortformer v2.1 (NVIDIA Open Model License) | up to 4 | ~1 s to settle a label |
 | `sortformer-v2` | Sortformer v2 | up to 4 | documented as better with many voices |
-| `lseend` | LS-EEND (MIT) | up to 10 | more false alarms, less stable |
+| `lseend` | LS-EEND (MIT) | up to 10 | **not recommended**: collapsed to 2 labels on a real 4-voice call |
 
 The default and the measured comparison are in `openspec/changes/add-speaker-diarization/tasks.md` (6.2).
 
