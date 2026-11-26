@@ -49,17 +49,32 @@ The default and the measured comparison are in `openspec/changes/add-speaker-dia
 
 **Echo suppression** (calls only), two layers:
 1. macOS voice processing on the mic, with other-audio ducking at minimum. If it can't start on your devices, the mic is recorded without it.
-2. A mic line whose words repeat a call line from the last few seconds is dropped. While the call side is talking, your live (partial) text is held back and only your finished lines are sent, so a dropped echo never leaves a stray line in the brain.
+2. Mic lines are cut wherever a call line starts or ends, so an echo never shares a line with your own words, and a mic line whose words repeat a call line from the last few seconds is dropped. While the call side is talking, your live (partial) text is held back and only your finished lines are sent, so a dropped echo never leaves a stray line in the brain.
 
 ## Settings
 
 `~/Library/Application Support/Breakdown Recorder/settings.json`, every key optional:
 
 ```json
-{ "diarizer": "sortformer-v2", "voiceProcessing": true }
+{
+  "diarizer": "sortformer",
+  "voiceProcessing": true,
+  "segmentation": {
+    "call": { "pause": 1.2, "sentencePause": 0.6, "maxLine": 30, "partialInterval": 1.5 },
+    "solo": { "pause": 2.0, "sentencePause": 1.0, "maxLine": 30, "partialInterval": 1.5 }
+  }
+}
 ```
 
-`--diarizer <name|off>` and `--no-voice-processing` override them for one run.
+The values shown are the defaults. A line stays open while one person talks (re-sent as a partial every `partialInterval` seconds) and closes on the first of:
+1. a change of voice on the call side;
+2. `pause` seconds of quiet;
+3. `sentencePause` seconds of quiet after the text ends a sentence;
+4. `maxLine` seconds.
+
+A value that's missing, the wrong type, or out of range (pause 0.3-10, sentence pause 0.2-pause, max line 5-30, partial interval 0.5-10) uses its default.
+
+`--diarizer <name|off>` and `--no-voice-processing` override them for one run, and replay takes `--settings <file>` to try another file.
 
 ## Permissions
 

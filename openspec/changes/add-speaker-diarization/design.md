@@ -57,7 +57,7 @@ Model loading follows the Whisper pattern: download once from Hugging Face with 
 One `SpeakerTimeline` actor per system stream, in RecorderCore, owns everything label-shaped:
 
 - Maps engine voice index → `speaker-<n>`, numbered from 1 in order of first *finalized* appearance (so a tentative false alarm never burns a number). Mapping never changes for the meeting.
-- Numbering: a voice gets the next number once it holds 0.3 s of contiguous finalized speech, or when a final line's range is mostly that voice. Never renumbered.
+- Numbering: a voice gets the next number when a change to it is emitted (an already-numbered voice needs 0.3 s, a new voice 1 s, longer than the diarizer's false alarms), or when a final line's range is mostly that voice. Never renumbered, and no number is spent on a blip that owns no line (tightened in tunable-line-segmentation, after a 0.9 s false alarm left `speaker-3` unused).
 - `label(over: Range<Int>, final: Bool) -> String?`: the voice with the most overlap with that sample range (finalized spans, plus tentative ones past the settled point); nil when nothing overlaps.
 - `speaker(for: Range<Int>, final: Bool) async -> String`: the labeller the pipeline calls (decision 4); `others` when not live or nothing overlaps.
 - `waitFinalized(through: Int, timeout: Double) async -> Bool`.

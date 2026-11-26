@@ -10,6 +10,8 @@
 #   echo-system.m4a  the call side (same as voices.m4a plus room for "me")
 #   echo-mic.m4a     the mic: a fourth voice ("me") in the gaps, plus the
 #                    call side bleeding in 150 ms late at -14 dB, plus faint noise
+#   quick-turns.m4a  voices.m4a with 0.4 s between turns (under the 1.2 s
+#                    call pause), so only a speaker change can split them
 #
 #   BreakdownRecorder --replay <dir>/voices.m4a --stream system
 #   BreakdownRecorder --replay-mic <dir>/echo-mic.m4a --replay-system <dir>/echo-system.m4a
@@ -67,9 +69,13 @@ for turn in "${turns[@]}"; do
 done
 ffmpeg -loglevel error -y -f concat -safe 0 -i "$work/voices.txt" -c:a aac -b:a 64k "$out/voices.m4a"
 
+ffmpeg -loglevel error -f lavfi -i anullsrc=r=16000:cl=mono -t 0.4 "$work/short-gap.wav"
+sed "s#$work/gap.wav#$work/short-gap.wav#" "$work/voices.txt" > "$work/quick.txt"
+ffmpeg -loglevel error -y -f concat -safe 0 -i "$work/quick.txt" -c:a aac -b:a 64k "$out/quick-turns.m4a"
+
 ffmpeg -loglevel error -y -i "$work/system.wav" -c:a aac -b:a 64k "$out/echo-system.m4a"
 ffmpeg -loglevel error -y -i "$work/me.wav" -i "$work/system.wav" -filter_complex \
   "[1]adelay=150,volume=-14dB[bleed];anoisesrc=color=pink:amplitude=0.003:sample_rate=16000[noise];[0][bleed][noise]amix=inputs=3:duration=first:normalize=0" \
   -ar 16000 -ac 1 -c:a aac -b:a 64k "$out/echo-mic.m4a"
 
-echo "wrote $out/voices.m4a, $out/echo-system.m4a, $out/echo-mic.m4a"
+echo "wrote $out/voices.m4a, $out/quick-turns.m4a, $out/echo-system.m4a, $out/echo-mic.m4a"

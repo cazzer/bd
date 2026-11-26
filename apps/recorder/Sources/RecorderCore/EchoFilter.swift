@@ -16,6 +16,11 @@
 // started before the mic line ended has been transcribed (bounded by
 // `finalWait`), then is compared with the system lines around it.
 //
+// Mic lines are also cut where call lines start and end (tunable-line-
+// segmentation): with long lines, the echo of a call line and the
+// person's own reply would otherwise share one mic line that matches no
+// single call line. `takeBoundaries` hands the mic runner those times.
+//
 // Matching is on normalized words in order: the mic line is an echo when
 // at least `minMatch` of its words appear, in order, in one system line
 // near it in time. A one-word mic line is an echo when that word is in a
@@ -39,6 +44,9 @@ public struct EchoFilterConfig: Sendable, Equatable {
     public var finalWait: Double = 3
     /// System lines older than this behind the newest are forgotten.
     public var retention: Double = 30
+    /// The echo of a call line ends this long after the line itself
+    /// (speaker-to-mic delay plus room tail); mic lines are cut there.
+    public var echoTail: Double = 0.3
 
     public init() {}
 }
@@ -56,6 +64,8 @@ public actor EchoFilter {
     private var openSince: Date?
     private var queued: [String: Date] = [:]
     private var lastSystemEnd: Date?
+    private var boundaries: [Date] = []
+    private var systemThrough: Date?
 
     public init(config: EchoFilterConfig = EchoFilterConfig()) {
         self.config = config
@@ -66,6 +76,36 @@ public actor EchoFilter {
     /// The system chunker's open chunk start, or nil when it has none.
     public func systemChunkOpen(since: Date?) {
         openSince = since
+        if let since { boundaries.append(since) }
+    }
+
+    /// A system line closed (reported when the chunker closes it, before
+    /// it is transcribed, so the mic can still cut its open line there).
+    public func systemLineEnded(at time: Date) {
+        boundaries.append(time.addingTimeInterval(config.echoTail))
+    }
+
+    /// The system runner has chunked audio up to `time` (`.distantFuture` when it has finished).
+    public func systemProgress(through time: Date) {
+        systemThrough = max(systemThrough ?? time, time)
+    }
+
+    /// Waits (up to `timeout`) until the system side has chunked audio up to
+    /// `time`, so the mic never cuts a line before the call boundaries for
+    /// that moment are known. Live, both streams run in real time and this
+    /// returns at once; in a max-speed replay it keeps the mic in step.
+    public func waitForSystem(through time: Date, timeout: Double = 2) async {
+        let deadline = Date().addingTimeInterval(timeout)
+        while (systemThrough ?? .distantPast) < time, Date() < deadline {
+            try? await Task.sleep(nanoseconds: 5_000_000)
+        }
+    }
+
+    /// Times where a call line started or ended (plus `echoTail`) since the
+    /// last call, in order: where the mic runner cuts its open line.
+    public func takeBoundaries() -> [Date] {
+        defer { boundaries = [] }
+        return boundaries.sorted()
     }
 
     /// A system final is queued for transcription.

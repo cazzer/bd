@@ -23,6 +23,8 @@ struct MeetingWiring {
 
     init(
         streams: [AudioStream],
+        mode: MeetingMode,
+        settings: RecorderSettings,
         startedAt: Date,
         clock: StreamClock,
         engine: @escaping @Sendable () async -> any Transcriber,
@@ -37,6 +39,10 @@ struct MeetingWiring {
             var hooks = PipelineHooks()
             var feed: DiarizationFeed?
             var onOpen: (@Sendable (Date?) async -> Void)?
+            var externalCuts: (@Sendable () async -> [Date])?
+            var onProgress: (@Sendable (Date) async -> Void)?
+            var awaitPeer: (@Sendable (Date) async -> Void)?
+            var onLineEnd: (@Sendable (Date) async -> Void)?
             switch stream {
             case .system:
                 if let timeline, let diarizers {
@@ -51,12 +57,23 @@ struct MeetingWiring {
                     hooks.finalQueued = { key, start in await echo.systemFinalQueued(key: key, start: start) }
                     hooks.finalSettled = { key in await echo.systemFinalSettled(key: key) }
                     onOpen = { since in await echo.systemChunkOpen(since: since) }
+                    onProgress = { time in await echo.systemProgress(through: time) }
+                    onLineEnd = { time in await echo.systemLineEnded(at: time) }
                 }
             case .mic:
-                if let echo { hooks.admit = { u in await echo.admit(u) } }
+                if let echo {
+                    hooks.admit = { u in await echo.admit(u) }
+                    externalCuts = { await echo.takeBoundaries() }
+                    awaitPeer = { time in await echo.waitForSystem(through: time) }
+                }
             }
             let pipeline = StreamPipeline(stream: stream, streamStart: startedAt, engine: engine, sink: sink, onError: onError, hooks: hooks)
-            runners[stream] = StreamRunner(stream: stream, pipeline: pipeline, clock: clock, diarization: feed, onOpenChunk: onOpen)
+            runners[stream] = StreamRunner(
+                stream: stream, pipeline: pipeline,
+                chunkerConfig: ChunkerConfig.resolved(mode: mode, settings: settings),
+                clock: clock, diarization: feed, onOpenChunk: onOpen, externalCuts: externalCuts,
+                onProgress: onProgress, awaitPeer: awaitPeer, onLineEnd: onLineEnd
+            )
         }
         self.runners = runners
         self.echo = echo

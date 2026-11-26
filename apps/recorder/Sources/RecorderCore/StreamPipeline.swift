@@ -56,6 +56,7 @@ public actor StreamPipeline {
     private var queue: [ChunkEvent] = []
     private var running = false
     private var lastPartialText: [String: String] = [:]
+    private var lastPartialThrough: [String: Int] = [:]
     private var idleWaiters: [CheckedContinuation<Void, Never>] = []
 
     public init(
@@ -82,6 +83,11 @@ public actor StreamPipeline {
         streamStart = start
     }
 
+    /// Stream sample offset of a wall-clock time.
+    public func sample(at time: Date) -> Int {
+        Int((time.timeIntervalSince(streamStart) * sampleRate).rounded())
+    }
+
     /// Wall-clock time of a stream sample offset.
     public func time(ofSample offset: Int) -> Date {
         streamStart.addingTimeInterval(Double(offset) / sampleRate)
@@ -98,6 +104,13 @@ public actor StreamPipeline {
             running = true
             Task { await self.drain() }
         }
+    }
+
+    /// The latest partial text for a line still open, and where its audio
+    /// ended (tunable-line-segmentation: the chunker's sentence rule).
+    public func latestPartial(for key: String) -> LineHint? {
+        guard let text = lastPartialText[key], let through = lastPartialThrough[key] else { return nil }
+        return LineHint(key: key, text: text, throughSample: through)
     }
 
     /// Returns once every queued job has been transcribed and sunk.
@@ -134,6 +147,7 @@ public actor StreamPipeline {
         }
         if event.isFinal {
             let fallback = lastPartialText.removeValue(forKey: snap.key)
+            lastPartialThrough.removeValue(forKey: snap.key)
             guard let finalText = text ?? fallback else {
                 await hooks.finalSettled?(snap.key)
                 return
@@ -142,6 +156,7 @@ public actor StreamPipeline {
         } else {
             guard let partialText = text else { return }
             lastPartialText[snap.key] = partialText
+            lastPartialThrough[snap.key] = snap.endSample
         }
         let range = snap.startSample..<snap.endSample
         let speaker = await hooks.speaker?(range, event.isFinal) ?? stream.speaker

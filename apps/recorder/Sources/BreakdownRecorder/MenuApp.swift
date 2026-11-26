@@ -158,6 +158,8 @@ final class RecorderController: NSObject, NSApplicationDelegate {
         let engines = self.engines!
         let wiring = MeetingWiring(
             streams: mode.streams,
+            mode: mode,
+            settings: settings,
             startedAt: startedAt,
             clock: .firstSamples,
             engine: { await engines.current() },

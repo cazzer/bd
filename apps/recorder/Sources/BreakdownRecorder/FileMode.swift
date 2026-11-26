@@ -7,6 +7,8 @@
 //     [--mode solo|call] [--engine auto|whisper|apple] [--ingest-url URL]
 //     [--title TEXT] [--diarizer sortformer|sortformer-v2|lseend|off]
 //   BreakdownRecorder --replay-mic <file> --replay-system <file> [same options]
+//   [--settings <file>] reads another settings file instead of the app's,
+//   to compare segmentation thresholds side by side.
 //
 // The two-file form (add-speaker-diarization) feeds both streams on one
 // clock into one call meeting, with the echo filter between them, so call
@@ -74,7 +76,7 @@ enum FileMode {
         guard let speed = ReplaySpeed(value("--speed") ?? "max") else { return fail("--speed must be 1x or max") }
         let mode = MeetingMode(rawValue: value("--mode") ?? (streams.contains(.system) ? "call" : "solo")) ?? .solo
         guard let choice = EngineChoice(rawValue: value("--engine") ?? "auto") else { return fail("--engine must be auto, whisper, or apple") }
-        let settings = RecorderSettings.load(from: Paths.settings)
+        let settings = RecorderSettings.load(from: value("--settings").map { URL(fileURLWithPath: $0) } ?? Paths.settings)
         let diarizerName = value("--diarizer") ?? settings.diarizer ?? DiarizerChoice.sortformer.rawValue
         let diarizerChoice = DiarizerChoice(rawValue: diarizerName)
         guard diarizerChoice != nil || diarizerName == "off" else { return fail("--diarizer must be sortformer, sortformer-v2, lseend, or off") }
@@ -123,6 +125,8 @@ enum FileMode {
         let labels = LabelTally()
         let wiring = MeetingWiring(
             streams: streams,
+            mode: mode,
+            settings: settings,
             startedAt: startedAt,
             clock: .fixed,
             engine: { await engines.current(choice) },

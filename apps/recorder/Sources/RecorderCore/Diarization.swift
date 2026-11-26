@@ -4,7 +4,9 @@
 //
 // `SpeakerTimeline` turns the engine's anonymous voice indexes into the
 // meeting's labels, `speaker-1`, `speaker-2`, … numbered from 1 in the
-// order voices are first heard and never renumbered. It answers "who spoke
+// order voices are first heard and never renumbered. A voice is numbered
+// when a change to it is emitted (a second of speech) or when a final line
+// is mostly that voice, never for a diarizer blip that owns no line. It answers "who spoke
 // over this range" for a transcribed line and publishes `SpeakerChange`
 // events for line forming.
 //
@@ -94,11 +96,17 @@ public struct SpeakerChange: Sendable, Equatable {
 
 public struct SpeakerTimelineConfig: Sendable, Equatable {
     public var sampleRate: Int = 16_000
-    /// A voice gets a number once it holds this much contiguous finalized
-    /// speech, so a one-frame false alarm never burns a label.
-    public var minRunToNumber: Double = 0.3
-    /// A different voice must hold this long before a change is emitted.
-    public var minTurn: Double = 0.3
+    /// A different, already-numbered voice must hold this long before a
+    /// change is emitted (and a line is cut). 0.6 s rather than 0.3 s: on
+    /// a real call, 0.3 s let diarizer flicker inside one person's speech
+    /// cut lines into mislabelled fragments (tunable-line-segmentation, 3.2).
+    public var minTurn: Double = 0.6
+    /// A voice with no number yet must hold this long before a change to it
+    /// is emitted (and it gets its number). Longer than `minTurn` because
+    /// the diarizer's false alarms run up to about a second, and a number
+    /// given to one would leave a gap in the labels. A shorter new voice
+    /// still gets its number from the first final line it dominates.
+    public var minTurnForNewVoice: Double = 1.0
     /// How long a final waits for its range to be finalized.
     public var finalLabelTimeout: Double = 2
     /// Finalized spans older than this behind the newest are forgotten.
@@ -163,9 +171,6 @@ public actor SpeakerTimeline {
             } else {
                 finalized.append(span)
             }
-            if labels[span.voice] == nil, finalized.last!.length >= config.samples(config.minRunToNumber) {
-                assignNumber(span.voice)
-            }
             track(span)
         }
         tentative = output.tentative.filter { $0.length > 0 && $0.endSample > output.finalizedThrough }
@@ -210,6 +215,11 @@ public actor SpeakerTimeline {
             _ = await waitFinalized(through: range.upperBound, timeout: config.finalLabelTimeout)
         }
         return label(over: range, final: final) ?? unlabelledSystemSpeaker
+    }
+
+    /// Changes emitted after the first `count` (a reader that remembers how many it has seen).
+    public func changes(after count: Int) -> [SpeakerChange] {
+        count < emitted.count ? Array(emitted[count...]) : []
     }
 
     /// Returns true once every sample before `through` is settled, false on
@@ -258,7 +268,9 @@ public actor SpeakerTimeline {
         } else {
             candidate = (span.voice, span.startSample, span.length)
         }
-        guard let c = candidate, c.length >= config.samples(config.minTurn) else { return }
+        guard let c = candidate else { return }
+        let needed = labels[c.voice] == nil ? config.minTurnForNewVoice : config.minTurn
+        guard c.length >= config.samples(needed) else { return }
         assignNumber(c.voice)
         let change = SpeakerChange(stream: .system, atSample: c.start, from: currentVoice.flatMap { labels[$0] }, to: labels[c.voice]!)
         currentVoice = c.voice

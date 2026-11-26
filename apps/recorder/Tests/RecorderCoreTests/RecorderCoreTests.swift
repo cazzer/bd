@@ -35,18 +35,19 @@ actor Collected {
         let c = Chunker(stream: .mic)
         var events = c.append(silence(1))
         events += c.append(tone(4))
-        events += c.append(silence(1))
+        events += c.append(silence(2))
         let keys = Set(events.map(\.snapshot.key))
         #expect(keys == ["mic-0"])
         #expect(events.filter(\.isFinal).count == 1)
         #expect(events.last?.isFinal == true)
-        #expect(events.filter { !$0.isFinal }.count == 2)  // at 1.5 s and 3.0 s of audio
+        // At 1.5 s and 3.0 s of audio, plus one probe 0.3 s into the pause.
+        #expect(events.filter { !$0.isFinal }.count == 3)
     }
 
     @Test func finalCarriesWallClockOffsetsWithPreRollAndNoTrailingSilence() throws {
         let c = Chunker(stream: .system)
         _ = c.append(silence(2))
-        let events = c.append(tone(1)) + c.append(silence(1))
+        let events = c.append(tone(1)) + c.append(silence(2))
         let found = events.first { $0.isFinal }
         let final = try #require(found).snapshot
         #expect(final.key == "system-0")
@@ -54,19 +55,19 @@ actor Collected {
         #expect(final.endSample == 48_000)  // speech ended at 3.0 s
     }
 
-    @Test func continuousSpeechSplitsAtTwentySeconds() {
+    @Test func continuousSpeechSplitsAtThirtySeconds() {
         let c = Chunker(stream: .mic)
-        let events = c.append(tone(25)) + c.flush()
+        let events = c.append(tone(35)) + c.flush()
         let finals = events.filter(\.isFinal).map(\.snapshot)
         #expect(finals.map(\.key) == ["mic-0", "mic-1"])
-        #expect(finals[0].samples.count == 20 * 16_000)
+        #expect(finals[0].samples.count == 30 * 16_000)
     }
 
     @Test func clicksAndSilenceSendNothingAndBurnNoKey() {
         let c = Chunker(stream: .mic)
         var events = c.append(silence(2))
-        events += c.append(tone(0.1)) + c.append(silence(1))  // a click
-        events += c.append(tone(1)) + c.append(silence(1))
+        events += c.append(tone(0.1)) + c.append(silence(2))  // a click
+        events += c.append(tone(1)) + c.append(silence(2))
         #expect(events.filter(\.isFinal).map(\.snapshot.key) == ["mic-1"])
     }
 
