@@ -20,7 +20,8 @@
 //     so an echo never shares a line with the person's own words;
 //   - the sentence hint: while the open line is in a pause, the
 //     pipeline's latest partial for it, so the chunker can close the line
-//     at a sentence end.
+//     at a sentence end; once speech has resumed, the same partial arriving
+//     late can still cut the line back at the pause (`lateSentenceCut`).
 
 import Foundation
 
@@ -100,6 +101,11 @@ public final class StreamRunner: Sendable {
                     hint = await pipeline.latestPartial(for: key)
                 }
                 await hand(chunker.append(batch, hint: hint))
+                // A sentence hint that arrived after the speaker went on
+                // cuts the line back at that pause (sentence-end-late-cut).
+                if !chunker.isPausing, let key = chunker.openChunkKey, let late = await pipeline.latestPartial(for: key) {
+                    await hand(chunker.lateSentenceCut(hint: late))
+                }
                 // External cuts apply once the chunker has passed them: a
                 // boundary at or ahead of the audio seen so far would land
                 // outside the open line and be lost.

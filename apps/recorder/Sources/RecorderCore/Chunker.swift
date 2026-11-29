@@ -17,6 +17,14 @@
 // one extra "probe" partial is emitted, so the text the sentence rule
 // reads is current by the time the sentence pause is reached.
 //
+// The probe can come back after the speaker has started again: a prompt
+// makes Whisper slower, and a 0.8 s gap leaves it about 0.5 s
+// (sentence-end-late-cut). So the line remembers each pause that was long
+// enough for the sentence rule, and `lateSentenceCut(hint:)` cuts it back
+// at that pause when a hint covering the pause, and not the words after
+// it, turns out to end a sentence. The words after the pause become a new
+// line, as if the close had happened on time.
+//
 // Times are sample offsets from the stream's start, so wall-clock
 // `occurred_at` is when the words were spoken, not when they were
 // transcribed.
@@ -159,10 +167,19 @@ public final class Chunker {
         var partialThrough: Int
         /// A probe partial was sent during the current pause.
         var probed: Bool
+        /// Pauses of at least `sentencePause` inside the line, oldest first.
+        var pauses: [Pause] = []
 
         var end: Int { start + samples.count }
     }
     private var open: OpenLine?
+
+    /// A pause inside an open line: speech ended at `voicedEnd` and started again at `resumeAt`.
+    private struct Pause {
+        var voicedEnd: Int
+        var resumeAt: Int
+    }
+    private static let maxPauses = 32
 
     public init(stream: AudioStream, config: ChunkerConfig = ChunkerConfig()) {
         self.stream = stream
@@ -229,8 +246,23 @@ public final class Chunker {
         line.sinceLastPartial = config.samples(config.partialInterval)   // a partial follows on the next speech frame
         line.partialThrough = atSample
         line.probed = false
+        line.pauses.removeAll { $0.voicedEnd < atSample }
         open = line
         return [.final(head)]
+    }
+
+    /// A late sentence hint (sentence-end-late-cut): when `hint` is for the
+    /// open line, ends a sentence, and covers a remembered pause but not
+    /// the speech after it, the line is cut at that pause: just before the
+    /// next words (keeping the pre-roll), never before the sentence's last
+    /// word. Otherwise nothing happens.
+    public func lateSentenceCut(hint: LineHint) -> [ChunkEvent] {
+        guard let line = open, hint.key == line.key, hint.endsSentence else { return [] }
+        let slack = config.frameSamples
+        guard let pause = line.pauses.last(where: {
+            hint.throughSample >= $0.voicedEnd - slack && hint.throughSample <= $0.resumeAt + slack
+        }) else { return [] }
+        return cut(atSample: max(pause.voicedEnd, pause.resumeAt - config.samples(config.preRoll)))
     }
 
     private func nextKey() -> String {
@@ -253,6 +285,10 @@ public final class Chunker {
             line.samples.append(contentsOf: frame)
             line.sinceLastPartial += frame.count
             if speech {
+                if line.silentSamples >= config.samples(config.sentencePause) {
+                    line.pauses.append(Pause(voicedEnd: line.lastVoicedEnd, resumeAt: frameStart))
+                    if line.pauses.count > Self.maxPauses { line.pauses.removeFirst() }
+                }
                 line.silentSamples = 0
                 line.voiced += frame.count
                 line.lastVoicedEnd = consumed
