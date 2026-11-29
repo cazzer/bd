@@ -17,6 +17,15 @@
 //              meeting) or 'others' when no voice label was available
 //              (add-speaker-diarization). A final may carry a different
 //              speaker than its partial; the upsert updates it and the title.
+//              optional `uncertain` (transcript-word-confidence): up to
+//              MAX_UNCERTAIN_WORDS words the engine scored low, each
+//              { index, word, offset, duration, score, clip? } — index
+//              among the text's whitespace-split words, offset/duration in
+//              seconds within the utterance, score 0-1, clip an absolute
+//              path to a short local audio file the recorder deletes after
+//              7 days. Stored only when non-empty, so a final posted
+//              without it clears a stored list. The content stays the
+//              plain text: readers mark the words, the store never does.
 //              one `child_of` edge utterance -> meeting, same source system
 //
 // The wire format the recorder posts (`RecorderBatch`) uses the metadata's
@@ -96,6 +105,9 @@ export type UtteranceStream = (typeof UTTERANCE_STREAMS)[number];
 export const MAX_RECORDER_BATCH_UTTERANCES = 500;
 export const MAX_UTTERANCE_TEXT_LENGTH = 20_000;
 export const MAX_SPEAKER_LENGTH = 100;
+export const MAX_UNCERTAIN_WORDS = 8;
+export const MAX_UNCERTAIN_WORD_LENGTH = 100;
+export const MAX_CLIP_PATH_LENGTH = 1000;
 const MAX_MEETING_TITLE_LENGTH = 200;
 const UTTERANCE_TITLE_TEXT_CHARS = 80;
 export const SEGMENT_KEY_PATTERN = /^[A-Za-z0-9._-]{1,100}$/;
@@ -123,6 +135,21 @@ export interface RecorderUtteranceInput {
   occurred_at: string;
   ended_at?: string | null;
   final: boolean;
+  uncertain?: UncertainWord[];
+}
+
+/** A word the engine scored low (transcript-word-confidence). */
+export interface UncertainWord {
+  /** Position among the text's whitespace-separated words, from 0. */
+  index: number;
+  word: string;
+  /** Seconds from the utterance's start. */
+  offset: number;
+  duration: number;
+  /** 0-1. */
+  score: number;
+  /** Absolute path of a local clip; the file expires after 7 days. */
+  clip?: string;
 }
 
 export interface RecorderBatch {
@@ -147,6 +174,7 @@ interface NormalizedUtterance {
   occurred_at: string;
   ended_at: string | null;
   final: boolean;
+  uncertain: UncertainWord[];
 }
 
 interface NormalizedBatch {
@@ -249,7 +277,46 @@ function normalizeUtterance(input: unknown, index: number): NormalizedUtterance 
   const occurredAt = canonicalTime(item, "occurred_at", input["occurred_at"], true) as string;
   const endedAt = canonicalTime(item, "ended_at", input["ended_at"], false);
   checkEndAfterStart(item, occurredAt, endedAt);
-  return { key, speaker, stream, text: text.trim(), occurred_at: occurredAt, ended_at: endedAt, final };
+  const uncertain = normalizeUncertain(item, input["uncertain"]);
+  return { key, speaker, stream, text: text.trim(), occurred_at: occurredAt, ended_at: endedAt, final, uncertain };
+}
+
+function normalizeUncertain(item: string, raw: unknown): UncertainWord[] {
+  if (raw === undefined || raw === null) return [];
+  if (!Array.isArray(raw)) throw new InvalidRecorderBatchError(item, "uncertain", raw, "must be an array");
+  if (raw.length > MAX_UNCERTAIN_WORDS) {
+    throw new InvalidRecorderBatchError(item, "uncertain", `${raw.length} entries`, `must have at most ${MAX_UNCERTAIN_WORDS} entries`);
+  }
+  return raw.map((entry: unknown, j): UncertainWord => {
+    const at = `uncertain[${j}]`;
+    if (!isRecord(entry)) throw new InvalidRecorderBatchError(item, at, entry, "must be an object");
+    const index = entry["index"];
+    if (typeof index !== "number" || !Number.isInteger(index) || index < 0) {
+      throw new InvalidRecorderBatchError(item, `${at}.index`, index, "must be a non-negative integer");
+    }
+    const word = entry["word"];
+    if (typeof word !== "string" || word.length === 0 || word.length > MAX_UNCERTAIN_WORD_LENGTH) {
+      throw new InvalidRecorderBatchError(item, `${at}.word`, word, `must be a string of 1 to ${MAX_UNCERTAIN_WORD_LENGTH} characters`);
+    }
+    const seconds = (field: "offset" | "duration"): number => {
+      const v = entry[field];
+      if (typeof v !== "number" || !Number.isFinite(v) || v < 0) {
+        throw new InvalidRecorderBatchError(item, `${at}.${field}`, v, "must be a finite number of seconds, at least 0");
+      }
+      return v;
+    };
+    const offset = seconds("offset");
+    const duration = seconds("duration");
+    const score = entry["score"];
+    if (typeof score !== "number" || !Number.isFinite(score) || score < 0 || score > 1) {
+      throw new InvalidRecorderBatchError(item, `${at}.score`, score, "must be a number between 0 and 1");
+    }
+    const clip = entry["clip"];
+    if (clip !== undefined && clip !== null && (typeof clip !== "string" || !clip.startsWith("/") || clip.length > MAX_CLIP_PATH_LENGTH)) {
+      throw new InvalidRecorderBatchError(item, `${at}.clip`, clip, `must be an absolute path of at most ${MAX_CLIP_PATH_LENGTH} characters`);
+    }
+    return { index, word, offset, duration, score, ...(typeof clip === "string" ? { clip } : {}) };
+  });
 }
 
 /**
@@ -347,6 +414,7 @@ export async function writeRecorderBatch(db: Database, input: unknown, options: 
     ...kept.map((u): NodeInput => {
       const metadata: Record<string, unknown> = { speaker: u.speaker, stream: u.stream, occurred_at: u.occurred_at, final: u.final };
       if (u.ended_at !== null) metadata["ended_at"] = u.ended_at;
+      if (u.uncertain.length > 0) metadata["uncertain"] = u.uncertain;
       return {
         nodeType: UTTERANCE_NODE_TYPE,
         sourceSystem,
@@ -432,6 +500,8 @@ export interface TranscriptUtterance {
   occurred_at: string | null;
   ended_at: string | null;
   final: boolean;
+  /** Present only when the recorder flagged words (transcript-word-confidence). */
+  uncertain?: UncertainWord[];
 }
 
 export interface Transcript {
@@ -607,6 +677,7 @@ export async function getTranscript(db: Database, query: TranscriptQuery = {}): 
       occurred_at: str(row.metadata["occurred_at"]),
       ended_at: str(row.metadata["ended_at"]),
       final: row.metadata["final"] === true,
+      ...(Array.isArray(row.metadata["uncertain"]) ? { uncertain: row.metadata["uncertain"] as UncertainWord[] } : {}),
     })),
     cursor: encodeCursor(next),
     hasMore,

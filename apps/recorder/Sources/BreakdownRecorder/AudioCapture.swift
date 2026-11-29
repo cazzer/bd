@@ -46,12 +46,6 @@ final class Resampler: @unchecked Sendable {
     }
 }
 
-struct RecorderError: LocalizedError {
-    let message: String
-    init(_ message: String) { self.message = message }
-    var errorDescription: String? { message }
-}
-
 protocol AudioSource: AnyObject {
     /// Starts capturing; samples arrive in order on `continuation`.
     func start(_ continuation: AsyncStream<[Float]>.Continuation) throws

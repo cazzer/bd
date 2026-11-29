@@ -6,7 +6,10 @@
 //   - one batch in flight at a time, which keeps batches in order;
 //   - a retryable failure puts the batch back (under anything newer) and
 //     backs off 1 s, 2 s, 4 s … capped at 30 s;
-//   - a rejected batch (400/413: retrying can never succeed) is dropped.
+//   - a rejected batch (400/413: retrying can never succeed) is dropped;
+//   - an unauthorized one (401/403) is kept and retried like a retryable
+//     failure, and `needsToken` stays set until a delivery succeeds
+//     (recorder-token-auth).
 // The meeting rides along with every batch; `meetingChanged` forces a
 // batch with no utterances (start, stop).
 
@@ -21,9 +24,12 @@ public struct PendingUtterance: Sendable, Equatable {
     public var final: Bool
     /// The contract's `speaker`: `me` on the mic; `speaker-<n>` or `others` on system audio.
     public var speaker: String
+    /// Words the engine scored low, finals only (transcript-word-confidence).
+    public var uncertain: [UncertainWord]
 
-    public init(key: String, stream: AudioStream, text: String, occurredAt: Date, endedAt: Date, final: Bool, speaker: String? = nil) {
+    public init(key: String, stream: AudioStream, text: String, occurredAt: Date, endedAt: Date, final: Bool, speaker: String? = nil, uncertain: [UncertainWord] = []) {
         self.key = key
+        self.uncertain = uncertain
         self.stream = stream
         self.speaker = speaker ?? stream.speaker
         self.text = text
@@ -39,6 +45,8 @@ public enum DeliveryOutcome: Sendable, Equatable {
     case rejected(String)
     /// Network error, 5xx, or a server without the route yet; try again later.
     case retryable(String)
+    /// 401/403: the server wants a token. Kept and retried; shown as "needs a token".
+    case unauthorized(String)
 }
 
 public struct Batcher: Sendable {
@@ -53,6 +61,8 @@ public struct Batcher: Sendable {
     public private(set) var consecutiveFailures = 0
     public private(set) var nextAttemptAt: Date?
     public private(set) var lastProblem: String?
+    /// The last failure was a 401/403 and nothing has been delivered since.
+    public private(set) var needsToken = false
 
     public init() {}
 
@@ -96,11 +106,13 @@ public struct Batcher: Sendable {
             consecutiveFailures = 0
             nextAttemptAt = nil
             lastProblem = nil
+            needsToken = false
         case .rejected(let why):
             consecutiveFailures = 0
             nextAttemptAt = nil
             lastProblem = "batch rejected: \(why)"
-        case .retryable(let why):
+        case .retryable(let why), .unauthorized(let why):
+            if case .unauthorized = outcome { needsToken = true }
             var merged: [String: PendingUtterance] = [:]
             var mergedOrder: [String] = []
             for u in batch {

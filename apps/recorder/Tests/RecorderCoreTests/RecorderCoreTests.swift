@@ -221,21 +221,7 @@ actor Collected {
         #expect(TextCleanup.clean("<|startoftranscript|> Hello there.") == "Hello there.")
         #expect(TextCleanup.clean("Thank you.") == "Thank you.")
         #expect(TextCleanup.clean("so so so so so so so so so") == nil)
-        #expect(TextCleanup.clean("I think Bramble should ship it") == "I think Bramble should ship it")
-    }
-}
-
-@Suite struct VocabularyTests {
-    @Test func promptListsTermsAndBadFileFallsBackToDefaults() throws {
-        #expect(Vocabulary.prompt(["Bramble", "MK's"]) == " Bramble, MK's.")
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        let file = dir.appendingPathComponent("vocabulary.json")
-        #expect(Vocabulary.load(from: file) == Vocabulary.defaults)
-        try Vocabulary.ensureFile(at: file)
-        #expect(Vocabulary.load(from: file) == Vocabulary.defaults)
-        try Data("[\"Grinder\", \" \"]".utf8).write(to: file)
-        #expect(Vocabulary.load(from: file) == ["Grinder"])
-        try? FileManager.default.removeItem(at: dir)
+        #expect(TextCleanup.clean("I think Zephyr should ship it") == "I think Zephyr should ship it")
     }
 }
 

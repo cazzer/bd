@@ -8,8 +8,11 @@ struct Paths {
     static let support: URL = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         .appendingPathComponent("Breakdown Recorder", isDirectory: true)
     static let models = support.appendingPathComponent("models", isDirectory: true)
-    static let vocabulary = support.appendingPathComponent("vocabulary.json")
+    /// Legacy fallback list, read only when settings.json has no `vocabulary.fallback`.
+    static let legacyVocabulary = support.appendingPathComponent("vocabulary.json")
     static let settings = support.appendingPathComponent("settings.json")
+    /// Uncertain-word clips, deleted after 7 days (transcript-word-confidence).
+    static let clips = support.appendingPathComponent("clips", isDirectory: true)
 }
 
 /// One meeting's streams wired together (add-speaker-diarization): a
@@ -26,6 +29,8 @@ struct MeetingWiring {
         mode: MeetingMode,
         settings: RecorderSettings,
         startedAt: Date,
+        meetingId: UUID,
+        clips: ClipStore?,
         clock: StreamClock,
         engine: @escaping @Sendable () async -> any Transcriber,
         diarizers: DiarizerProvider?,
@@ -67,7 +72,20 @@ struct MeetingWiring {
                     awaitPeer = { time in await echo.waitForSystem(through: time) }
                 }
             }
-            let pipeline = StreamPipeline(stream: stream, streamStart: startedAt, engine: engine, sink: sink, onError: onError, hooks: hooks)
+            if let clips {
+                hooks.clip = { key, word, chunk in
+                    do {
+                        return try clips.write(meeting: meetingId, key: key, word: word, chunk: chunk).path
+                    } catch {
+                        onError("clip for \(key) not written: \(error.localizedDescription)")
+                        return nil
+                    }
+                }
+            }
+            let pipeline = StreamPipeline(
+                stream: stream, streamStart: startedAt, engine: engine, sink: sink, onError: onError, hooks: hooks,
+                uncertainty: UncertaintyConfig.resolved(settings)
+            )
             runners[stream] = StreamRunner(
                 stream: stream, pipeline: pipeline,
                 chunkerConfig: ChunkerConfig.resolved(mode: mode, settings: settings),

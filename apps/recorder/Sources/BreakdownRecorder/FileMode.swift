@@ -9,6 +9,12 @@
 //   BreakdownRecorder --replay-mic <file> --replay-system <file> [same options]
 //   [--settings <file>] reads another settings file instead of the app's,
 //   to compare segmentation thresholds side by side.
+//   [--token <t>] (else BREAKDOWN_TOKEN, else `token` in the settings file)
+//   authorizes against a brain that is not a loopback peer.
+//   [--no-vocabulary] skips the brain's /vocabulary/slice (the fallback
+//   list from settings is used); [--keep-clips] writes uncertain-word clips
+//   to the app's clips folder instead of a temporary one removed at exit,
+//   so replaying a confidential file leaves no audio behind by default.
 //
 // The two-file form (add-speaker-diarization) feeds both streams on one
 // clock into one call meeting, with the echo filter between them, so call
@@ -90,8 +96,7 @@ enum FileMode {
             }
         }
 
-        let vocabulary = Vocabulary.load(from: Paths.vocabulary)
-        let engines = EngineProvider(modelBase: Paths.models, vocabulary: vocabulary) { name in note("[engine] \(name)") }
+        let engines = EngineProvider(modelBase: Paths.models) { name in note("[engine] \(name)") }
         if choice == .whisper {
             let loadStart = Date()
             do {
@@ -110,9 +115,31 @@ enum FileMode {
             if await provider.waitUntilReady() { diarizers = provider }
         }
 
-        let startedAt = Date()
         let names = inputs.map { URL(fileURLWithPath: $0.path).lastPathComponent }.joined(separator: " + ")
-        let meeting = MeetingState(title: value("--title") ?? "Replay · \(names)", mode: mode, startedAt: startedAt)
+        let meeting = MeetingState(title: value("--title") ?? "Replay · \(names)", mode: mode, startedAt: Date())
+
+        // Vocabulary for this meeting, as live: fallback, then the slice.
+        let vocabulary = MeetingVocabulary(
+            meetingId: meeting.id,
+            config: VocabularyConfig.resolved(settings, legacyFile: Paths.legacyVocabulary),
+            client: args.contains("--no-vocabulary") ? nil : VocabularyClient(endpoint: VocabularyClient.endpoint(forIngest: ingest.url), token: ingest.token),
+            apply: { terms in
+                await engines.setVocabulary(terms)
+                note("[vocabulary → \(terms.count) terms\(terms.isEmpty ? "" : ": " + terms.prefix(8).joined(separator: ", "))]")
+            },
+            onNote: { note("[\($0)]") }
+        )
+        await vocabulary.start()
+        let vocabTerms = await vocabulary.terms
+        print("vocabulary: \(vocabTerms.count) terms from \(await vocabulary.source.rawValue)")
+
+        // Clips go to a temporary folder unless --keep-clips.
+        let keepClips = args.contains("--keep-clips")
+        let clipRoot = keepClips ? Paths.clips : FileManager.default.temporaryDirectory.appendingPathComponent("breakdown-replay-clips-\(meeting.id.uuidString.lowercased())", isDirectory: true)
+        let clips: ClipStore? = UncertaintyConfig.resolved(settings).clips ? ClipStore(root: clipRoot) : nil
+        defer { if !keepClips { try? FileManager.default.removeItem(at: clipRoot) } }
+
+        let startedAt = meeting.startedAt
         let deliverer = Deliverer(meeting: meeting, client: ingest) { status in
             if let problem = status.problem { note("[delivery] \(problem)") }
         }
@@ -128,6 +155,8 @@ enum FileMode {
             mode: mode,
             settings: settings,
             startedAt: startedAt,
+            meetingId: meeting.id,
+            clips: clips,
             clock: .fixed,
             engine: { await engines.current(choice) },
             diarizers: diarizers,
@@ -136,6 +165,9 @@ enum FileMode {
                     labels.add(u.speaker)
                     let offset = u.occurredAt.timeIntervalSince(startedAt)
                     print(String(format: "[%@ %6.1fs] %@", u.speaker, offset, u.text))
+                    if !u.uncertain.isEmpty {
+                        print("    uncertain: " + u.uncertain.map { String(format: "%@(%.2f)%@", $0.word, $0.score, $0.clip == nil ? "" : " ♪") }.joined(separator: ", "))
+                    }
                 }
                 await deliverer.submit(u)
             },
@@ -167,6 +199,7 @@ enum FileMode {
             }
         }
         await wiring.finish()
+        await vocabulary.stop()
         let duration = Double(fed) / transcriptionSampleRate
         let processing = Date().timeIntervalSince(feedStart)
 
@@ -182,6 +215,11 @@ enum FileMode {
             for u in dropped { print("  dropped [me \(String(format: "%6.1fs", u.occurredAt.timeIntervalSince(startedAt)))] \(u.text)") }
         }
         print("meeting: meeting:\(meeting.id.uuidString.lowercased())")
+        if let clips, keepClips {
+            let folder = clips.root.appendingPathComponent(meeting.id.uuidString.lowercased())
+            let count = (try? FileManager.default.contentsOfDirectory(atPath: folder.path))?.count ?? 0
+            print("clips: \(count) in \(folder.path)")
+        }
         print(String(format: "audio %.1f s, replayed at %@ in %.1f s, delivered: %@", duration, speed == .realtime ? "1x" : "max", processing, delivered ? "yes" : "NO"))
         // At max speed the file runs ahead of the wall clock, so "latency" would
         // be meaningless (often negative); it is reported only at 1x.

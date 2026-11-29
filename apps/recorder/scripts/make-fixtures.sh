@@ -12,9 +12,13 @@
 #                    call side bleeding in 150 ms late at -14 dB, plus faint noise
 #   quick-turns.m4a  voices.m4a with 0.4 s between turns (under the 1.2 s
 #                    call pause), so only a speaker change can split them
+#   uncertain.m4a    invented names and jargon over light noise, for word
+#                    confidence (transcript-word-confidence): Whisper should
+#                    score those words low and the rest high
 #
 #   BreakdownRecorder --replay <dir>/voices.m4a --stream system
 #   BreakdownRecorder --replay-mic <dir>/echo-mic.m4a --replay-system <dir>/echo-system.m4a
+#   BreakdownRecorder --replay <dir>/uncertain.m4a --stream system --keep-clips
 #
 # Synthetic voices are an easy case for diarization; a real call recording
 # is still needed to judge label stability.
@@ -78,4 +82,25 @@ ffmpeg -loglevel error -y -i "$work/me.wav" -i "$work/system.wav" -filter_comple
   "[1]adelay=150,volume=-14dB[bleed];anoisesrc=color=pink:amplitude=0.003:sample_rate=16000[noise];[0][bleed][noise]amix=inputs=3:duration=first:normalize=0" \
   -ar 16000 -ac 1 -c:a aac -b:a 64k "$out/echo-mic.m4a"
 
-echo "wrote $out/voices.m4a, $out/quick-turns.m4a, $out/echo-system.m4a, $out/echo-mic.m4a"
+
+# uncertain.m4a: made-up names (Quorvex, Tallisandra, Zephyrion) and a
+# made-up acronym said once each, between ordinary words, over pink noise.
+unsure=(
+  "Daniel|We signed the Quorvex renewal yesterday, so the pilot starts in March."
+  "Karen|Tallisandra from the vendor side wants the Zephyrion numbers by Friday."
+  "Daniel|Send her the KVRT report and copy the whole team on it."
+)
+: > "$work/unsure.txt"
+i=0
+for turn in "${unsure[@]}"; do
+  IFS='|' read -r voice line <<<"$turn"
+  say -v "$voice" -o "$work/u$i.aiff" "$line"
+  ffmpeg -loglevel error -i "$work/u$i.aiff" -ar 16000 -ac 1 "$work/u$i.wav"
+  printf "file '%s'\nfile '%s'\n" "$work/u$i.wav" "$work/gap.wav" >> "$work/unsure.txt"
+  i=$((i + 1))
+done
+ffmpeg -loglevel error -y -f concat -safe 0 -i "$work/unsure.txt" "$work/unsure.wav"
+ffmpeg -loglevel error -y -i "$work/unsure.wav" -filter_complex \
+  "anoisesrc=color=pink:amplitude=0.01:sample_rate=16000[noise];[0][noise]amix=inputs=2:duration=first:normalize=0" \
+  -ar 16000 -ac 1 -c:a aac -b:a 64k "$out/uncertain.m4a"
+echo "wrote $out/voices.m4a, $out/quick-turns.m4a, $out/echo-system.m4a, $out/echo-mic.m4a, $out/uncertain.m4a"

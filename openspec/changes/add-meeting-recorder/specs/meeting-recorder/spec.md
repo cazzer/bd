@@ -71,7 +71,7 @@ The recorder SHALL transcribe with the Whisper large-v3-turbo engine once its mo
 - **THEN** utterances are transcribed by the fallback engine and still reach the brain, and the menu names the fallback engine
 
 #### Scenario: Vocabulary hints
-- **WHEN** someone says "Bramble" with the default vocabulary list in place
+- **WHEN** someone says a name from the vocabulary list
 - **THEN** the Whisper engine is given that list as its prompt for every chunk
 
 ### Requirement: File replay input

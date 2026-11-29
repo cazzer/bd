@@ -1053,6 +1053,31 @@ describe("brain_transcript", () => {
     expect(seen.size).toBe(30);
   });
 
+  it("marks uncertain words as word(?) and returns the entries, leaving other utterances unchanged (spec: one uncertain word, old utterances)", async () => {
+    const src = `mcp-rec-${uniqueSuffix()}`;
+    usedSourceSystems.push(src);
+    const id = randomUUID();
+    const entry = { index: 2, word: "Zephyr", offset: 0.8, duration: 0.4, score: 0.31, clip: "/tmp/clips/a/system-0-2.wav" };
+    const { meetingId } = await writeRecorderBatch(
+      db,
+      {
+        meeting: { id, mode: "call", status: "recording", occurred_at: "2001-02-03T10:00:00Z" },
+        utterances: [
+          { key: "system-0", speaker: "speaker-1", stream: "system", text: "We met Zephyr on Friday.", occurred_at: "2001-02-03T10:00:01Z", final: true, uncertain: [entry] },
+          { key: "mic-0", speaker: "me", stream: "mic", text: "Sounds good.", occurred_at: "2001-02-03T10:00:04Z", final: true },
+        ],
+      },
+      { sourceSystem: src },
+    );
+    const { client } = await connectClient({ readOnly: true });
+    const t = parseText(await client.callTool({ name: "brain_transcript", arguments: { meetingId } }));
+    expect(t.utterances[0]).toMatchObject({ text: "We met Zephyr(?) on Friday.", uncertain: [entry] });
+    expect(t.utterances[1].text).toBe("Sounds good.");
+    expect(t.utterances[1]).not.toHaveProperty("uncertain");
+    const [stored] = await db.select().from(nodes).where(and(eq(nodes.sourceSystem, src), eq(nodes.externalId, `meeting:${id}/system-0`)));
+    expect(stored!.content).toBe("We met Zephyr on Friday.");
+  });
+
   it("names meetingId for a non-meeting node and cursor for a malformed cursor", async () => {
     const src = `mcp-rec-${uniqueSuffix()}`;
     await recordMeeting(src, 1);

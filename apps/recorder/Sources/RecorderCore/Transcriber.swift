@@ -13,6 +13,16 @@ public protocol Transcriber: AnyObject, Sendable {
     /// pass over a chunk that is still being spoken; an engine may decode a
     /// partial more cheaply.
     func transcribe(_ samples: [Float], final: Bool) async throws -> String
+
+    /// The same, with per-word scores where the engine has them
+    /// (transcript-word-confidence). Default: `transcribe` with no words.
+    func transcribeWords(_ samples: [Float], final: Bool) async throws -> Transcription
+}
+
+extension Transcriber {
+    public func transcribeWords(_ samples: [Float], final: Bool) async throws -> Transcription {
+        Transcription(text: try await transcribe(samples, final: final))
+    }
 }
 
 /// Which audio a chunk came from. The raw value is the contract's `stream`.

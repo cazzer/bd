@@ -41,20 +41,40 @@ final class WhisperTranscriber: Transcriber, @unchecked Sendable {
     static let variant = "openai_whisper-large-v3-v20240930_turbo"
     let engineName = "Whisper large-v3-turbo"
 
+    /// Whisper's prompt is at most 224 tokens; leave room.
+    static let maxPromptTokens = 200
+
     private let kit: WhisperKit
-    private let promptTokens: [Int]?
-    private let vocabularyWords: Set<String>
+    // Read and written only inside the gate.
+    private var promptTokens: [Int]?
+    private var vocabularyWords: Set<String> = []
     private let gate = AsyncGate()
 
     private init(kit: WhisperKit, vocabulary: [String]) {
         self.kit = kit
-        self.vocabularyWords = Set(vocabulary.flatMap { $0.lowercased().split(whereSeparator: { !$0.isLetter && !$0.isNumber && $0 != "'" }).map(String.init) })
-        if let tokenizer = kit.tokenizer {
-            let tokens = tokenizer.encode(text: Vocabulary.prompt(vocabulary)).filter { $0 < tokenizer.specialTokens.specialTokenBegin }
-            promptTokens = Array(tokens.suffix(200))
-        } else {
-            promptTokens = nil
+        (promptTokens, vocabularyWords) = Self.prompt(for: vocabulary, kit: kit)
+    }
+
+    /// Replaces the prompt from the next transcription on (transcript-word-
+    /// confidence, design.md decision 8). Taken inside the gate, so a decode
+    /// in progress finishes with the old prompt.
+    func setVocabulary(_ terms: [String]) async {
+        await gate.enter()
+        (promptTokens, vocabularyWords) = Self.prompt(for: terms, kit: kit)
+        await gate.leave()
+    }
+
+    /// Prompt tokens for the terms that fit, cut by whole terms from the end
+    /// (the slice lists corrections first), and the words of those terms.
+    private static func prompt(for terms: [String], kit: WhisperKit) -> ([Int]?, Set<String>) {
+        guard let tokenizer = kit.tokenizer, !terms.isEmpty else { return (nil, []) }
+        let encode: ([String]) -> [Int] = { list in
+            tokenizer.encode(text: Vocabulary.prompt(list)).filter { $0 < tokenizer.specialTokens.specialTokenBegin }
         }
+        let kept = Vocabulary.fit(terms, maxTokens: maxPromptTokens) { encode($0).count }
+        guard !kept.isEmpty else { return (nil, []) }
+        let words = Set(kept.flatMap { $0.lowercased().split(whereSeparator: { !$0.isLetter && !$0.isNumber && $0 != "'" }).map(String.init) })
+        return (encode(kept), words)
     }
 
     /// Downloads the model if it is not already under `modelBase`, then loads it.
@@ -67,6 +87,14 @@ final class WhisperTranscriber: Transcriber, @unchecked Sendable {
     }
 
     func transcribe(_ samples: [Float], final: Bool) async throws -> String {
+        try await transcribeWords(samples, final: final).text
+    }
+
+    /// Finals ask WhisperKit for word timings (an alignment pass over the
+    /// decoder's cross-attention); each word's probability is the mean of
+    /// its tokens' (transcript-word-confidence, design.md decisions 1-2).
+    /// Partials skip it to stay cheap.
+    func transcribeWords(_ samples: [Float], final: Bool) async throws -> Transcription {
         await gate.enter()
         do {
             let options = DecodingOptions(
@@ -78,11 +106,20 @@ final class WhisperTranscriber: Transcriber, @unchecked Sendable {
                 detectLanguage: false,
                 skipSpecialTokens: true,
                 withoutTimestamps: true,
+                wordTimestamps: final,
                 promptTokens: promptTokens
             )
             let results = try await kit.transcribe(audioArray: samples, decodeOptions: options)
             await gate.leave()
-            return dropEchoedPrompt(results.map(\.text).joined(separator: " "))
+            let text = dropEchoedPrompt(results.map(\.text).joined(separator: " "))
+            guard final, !text.isEmpty else { return Transcription(text: text) }
+            let words = results.flatMap(\.segments).flatMap { $0.words ?? [] }.map {
+                TranscribedWord(text: $0.word.trimmingCharacters(in: .whitespaces), start: Double($0.start), end: Double($0.end), probability: Double($0.probability))
+            }
+            if ProcessInfo.processInfo.environment["BREAKDOWN_DEBUG_WORDS"] != nil {
+                FileHandle.standardError.write(Data(("[words] " + words.map { String(format: "%@ %.2f", $0.text, $0.probability) }.joined(separator: " | ") + "\n").utf8))
+            }
+            return Transcription(text: text, words: words)
         } catch {
             await gate.leave()
             throw error
@@ -103,7 +140,8 @@ final class WhisperTranscriber: Transcriber, @unchecked Sendable {
 final class AppleSpeechTranscriber: Transcriber, @unchecked Sendable {
     let engineName = "Apple Speech"
     private let locale: Locale
-    private let vocabulary: [String]
+    // Read and written only inside the gate.
+    private var vocabulary: [String]
     private let gate = AsyncGate()
 
     private init(locale: Locale, vocabulary: [String]) {
@@ -121,6 +159,12 @@ final class AppleSpeechTranscriber: Transcriber, @unchecked Sendable {
             try await request.downloadAndInstall()
         }
         return AppleSpeechTranscriber(locale: locale, vocabulary: vocabulary)
+    }
+
+    func setVocabulary(_ terms: [String]) async {
+        await gate.enter()
+        vocabulary = terms
+        await gate.leave()
     }
 
     func transcribe(_ samples: [Float], final: Bool) async throws -> String {
@@ -197,13 +241,20 @@ actor EngineProvider {
     private var apple: AppleSpeechTranscriber?
     private var whisperTask: Task<Void, Never>?
     private let modelBase: URL
-    private let vocabulary: [String]
+    private var vocabulary: [String]
     private let onChange: @Sendable (String) -> Void
 
-    init(modelBase: URL, vocabulary: [String], onChange: @escaping @Sendable (String) -> Void = { _ in }) {
+    init(modelBase: URL, vocabulary: [String] = [], onChange: @escaping @Sendable (String) -> Void = { _ in }) {
         self.modelBase = modelBase
         self.vocabulary = vocabulary
         self.onChange = onChange
+    }
+
+    /// The meeting's vocabulary, for every engine from its next transcription on.
+    func setVocabulary(_ terms: [String]) async {
+        vocabulary = terms
+        await whisper?.setVocabulary(terms)
+        await apple?.setVocabulary(terms)
     }
 
     /// Starts downloading and loading Whisper in the background (once).
@@ -216,7 +267,7 @@ actor EngineProvider {
                 let loaded = try await WhisperTranscriber.load(modelBase: modelBase, vocabulary: vocabulary) { fraction in
                     Task { await self.downloadProgress(fraction) }
                 }
-                self.whisperReady(loaded)
+                await self.whisperReady(loaded)
             } catch {
                 self.whisperFailed(error.localizedDescription)
             }
@@ -256,7 +307,8 @@ actor EngineProvider {
         }
     }
 
-    private func whisperReady(_ loaded: WhisperTranscriber) {
+    private func whisperReady(_ loaded: WhisperTranscriber) async {
+        await loaded.setVocabulary(vocabulary)
         whisper = loaded
         whisperState = .ready
         report()
