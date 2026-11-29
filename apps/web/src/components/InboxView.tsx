@@ -24,17 +24,40 @@
 // on a card), d dismisses, c focuses the message box, o opens the item in an
 // interactive Claude session. Ctrl/Cmd+Enter accepts and Ctrl/Cmd+Shift+Enter
 // requests changes, as in the board's run.
+//
+// On a server without herdr (laptop-relay design.md decision 8) a decision
+// on a pane item comes back with its prompt queued for the laptop relay
+// (`notified.relay`). The relay's state is read per item, for the pane items
+// loaded (lib/useRelayActionsFor.ts: each one's open action, else the one
+// that finished in the last day), with every re-read of the list and every
+// 2 s while one is open. The strips under the header come from it: a
+// decision made here shows "the relay will tell the pane" for 5 s; every
+// loaded item whose prompt failed shows its error until dismissed, so a
+// second decision never hides the first's failure, and a failure that
+// happened while the inbox was closed shows when it opens. The detail says
+// the selected item's relay state, and its recipient line says the agent
+// will be told when the relay runs.
+//
+// An outcome request (an item bound to a hangar session, `hangarOutcome`)
+// shows a banner above its card, built from the binding and the server's
+// read of that session (`hangarOutcomeSession`), never from the item's text:
+// what a click releases, and that it deletes the disk.
 
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
-import { filterBySource, groupByWork, needsMeRows, REVIEW_SOURCE, sourcesOf, type NeedsMeRow, type WorkGroupSlot } from "../lib/inboxRows.js";
-import { navigate } from "../lib/navigate.js";
+import { filterBySource, groupByWork, hangarOriginLabel, INBOX_POLL_MS, needsMeRows, REVIEW_SOURCE, sourcesOf, type NeedsMeRow, type WorkGroupSlot } from "../lib/inboxRows.js";
+import { addressProjects, navigate } from "../lib/navigate.js";
 import { CARD_MOVED_TEXT, cardActions, chosenOption, describeChosen, isCardMovedRefusal, type CardOption } from "../lib/reviewCard.js";
+import { describeRelayPrompt, type RelayActionView } from "../lib/relayAction.js";
 import { decisionBlocked } from "../lib/reviewDrawer.js";
+import { inboxChanged } from "../lib/useInboxCount.js";
+import { MAX_RELAY_ORIGIN_IDS, useRelayActionsFor } from "../lib/useRelayActionsFor.js";
+import { useRelayStatus } from "../lib/useRelayStatus.js";
 import { trpc } from "../trpc.js";
 import { cardShortcut, DecisionCardBody, DecisionFooter, primaryDecision, type CardOutcome, type DecisionCardData, type Refusal } from "./DecisionCard.js";
 import { EvidenceView } from "./EvidenceView.js";
 import { ReviewItemPanel } from "./ReviewItemPanel.js";
-import { ReviewQueuePill, storeDraft, useReviewQueue, useShellDrawer } from "./ReviewQueue.js";
+import { storeDraft, useReviewQueue, useShellDrawer } from "./ReviewQueue.js";
+import { ViewToolbar } from "./ViewToolbar.js";
 import { SessionLinks, type SessionLinkResult } from "./SessionLinks.js";
 
 type InboxResult = Awaited<ReturnType<typeof trpc.inbox.query>>;
@@ -50,8 +73,6 @@ const TABS: { key: Tab; label: string; statuses: Item["status"][] }[] = [
   { key: "agent", label: "With agent", statuses: ["changes", "accepted", "session"] },
   { key: "closed", label: "Closed", statuses: ["done", "dismissed"] },
 ];
-
-const POLL_MS = 15_000;
 
 const SOURCE_LABEL: Record<string, string> = {
   gmail: "Email",
@@ -120,6 +141,13 @@ export function InboxView({ item: selectedKey, source }: { item: string | null; 
   const [now, setNow] = useState(() => Date.now());
   const generation = useRef(0);
   const queue = useReviewQueue();
+  /** Decisions made here whose pane prompt was queued for the laptop relay: each shows its strip for a while. */
+  const [fresh, setFresh] = useState<ReadonlyArray<{ actionId: number; itemId: string; pane: string | null }>>([]);
+  /** Failed prompts whose strip the person dismissed (this visit). */
+  const [dismissed, setDismissed] = useState<ReadonlySet<number>>(() => new Set());
+  /** Bumped by every read of the list, so the relay read follows it. */
+  const [listVersion, setListVersion] = useState(0);
+  const herdrMissing = useRelayStatus()?.status.missingBinaries.includes("herdr") === true;
 
   const load = useCallback(async () => {
     const mine = ++generation.current;
@@ -131,6 +159,7 @@ export function InboxView({ item: selectedKey, source }: { item: string | null; 
       setData(result);
       setError(null);
       setNow(Date.now());
+      setListVersion((v) => v + 1);
     } catch (err) {
       if (mine !== generation.current) return;
       setError(messageOf(err));
@@ -141,7 +170,7 @@ export function InboxView({ item: selectedKey, source }: { item: string | null; 
     void load();
     const timer = window.setInterval(() => {
       if (document.visibilityState === "visible") void load();
-    }, POLL_MS);
+    }, INBOX_POLL_MS);
     return () => window.clearInterval(timer);
   }, [load]);
 
@@ -154,6 +183,35 @@ export function InboxView({ item: selectedKey, source }: { item: string | null; 
     return map;
   }, [all]);
   const byId = useMemo(() => new Map(all.map((i) => [i.id, i])), [all]);
+
+  // The relay actions of the pane items loaded (module header): the ones
+  // decided here first, then the most recently updated, up to the read's cap.
+  const relayIds = useMemo(() => {
+    if (!herdrMissing && fresh.length === 0) return [];
+    const panes = all.filter((i) => i.pane !== null).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+    return [...new Set([...fresh.map((f) => f.itemId).reverse(), ...panes.map((i) => i.id)])].slice(0, MAX_RELAY_ORIGIN_IDS);
+  }, [all, fresh, herdrMissing]);
+  const relayActions = useRelayActionsFor(relayIds, listVersion);
+  const promptOf = useCallback(
+    (itemId: string): RelayActionView | null => {
+      const action = relayActions.get(itemId);
+      return action !== undefined && action.kind === "herdr_prompt" ? action : null;
+    },
+    [relayActions],
+  );
+  const relayStrips = useMemo(() => {
+    const failed = [...relayActions.values()].filter((a) => a.kind === "herdr_prompt" && a.state === "failed" && !dismissed.has(a.id) && byId.has(a.originNodeId));
+    const failedIds = new Set(failed.map((a) => a.id));
+    return [
+      ...failed.map((a) => ({ actionId: a.id, action: a as RelayActionView | null, pane: byId.get(a.originNodeId)?.pane ?? null })),
+      ...fresh
+        .filter((f) => !failedIds.has(f.actionId) && !dismissed.has(f.actionId))
+        .map((f) => {
+          const action = promptOf(f.itemId);
+          return { actionId: f.actionId, action: action?.id === f.actionId ? action : null, pane: f.pane };
+        }),
+    ];
+  }, [relayActions, dismissed, byId, fresh, promptOf]);
 
   const needsMe = useMemo(() => needsMeRows(all, queue.reviews), [all, queue.reviews]);
   const sources = useMemo(() => sourcesOf(needsMe), [needsMe]);
@@ -206,7 +264,7 @@ export function InboxView({ item: selectedKey, source }: { item: string | null; 
     if (home !== undefined) setTab((current) => (TABS.find((t) => t.key === current)!.statuses.includes(addressedStatus) ? current : home));
   }, [selectedKey, addressedStatus]);
 
-  const go = useCallback((item: string | null, nextSource: string | null = source) => navigate({ view: "inbox", item, source: nextSource }, "replace"), [source]);
+  const go = useCallback((item: string | null, nextSource: string | null = source) => navigate({ view: "inbox", item, source: nextSource, projects: addressProjects() }, "replace"), [source]);
 
   const move = useCallback(
     (delta: number) => {
@@ -229,30 +287,42 @@ export function InboxView({ item: selectedKey, source }: { item: string | null; 
     [rows, go],
   );
 
+  // A reload after the reader changed something (a decision, a release, a
+  // session opened, a card that moved under them, a work link removed): the
+  // header's inbox count is told at once rather than at its next poll.
+  const reloadChanged = useCallback(async () => {
+    await load();
+    inboxChanged();
+  }, [load]);
+
   const decide = useCallback(
     async (item: Item, decision: Decision, message = "", option?: string) => {
-      await trpc.inboxDecision.mutate({ id: item.id, decision, message, ...(option === undefined ? {} : { option }) });
+      const result = await trpc.inboxDecision.mutate({ id: item.id, decision, message, ...(option === undefined ? {} : { option }) });
+      if ("relay" in result.notified) {
+        const actionId = result.notified.relay;
+        setFresh((prev) => [...prev.filter((f) => f.itemId !== item.id), { actionId, itemId: item.id, pane: item.pane }]);
+      }
       if (item.parentId === null) moveOnFrom(item.id);
-      await load();
+      await reloadChanged();
     },
-    [moveOnFrom, load],
+    [moveOnFrom, reloadChanged],
   );
 
   const release = useCallback(
     async (item: Item) => {
       await trpc.inboxRelease.mutate({ id: item.id });
-      await load();
+      await reloadChanged();
     },
-    [load],
+    [reloadChanged],
   );
 
   const openSession = useCallback(
     async (item: Item): Promise<SessionLinkResult> => {
       const r = await trpc.inboxOpenSession.mutate({ id: item.id });
-      await load();
+      await reloadChanged();
       return { ok: true, tab: r.tab };
     },
-    [load],
+    [reloadChanged],
   );
 
   const message = useRef<HTMLTextAreaElement | null>(null);
@@ -287,40 +357,45 @@ export function InboxView({ item: selectedKey, source }: { item: string | null; 
   }
 
   return (
-    <main className="flex h-dvh w-screen flex-col overflow-hidden">
+    <main className="flex h-full w-screen flex-col overflow-hidden">
       <div aria-hidden="true" className="ambience pointer-events-none fixed inset-0 -z-10" />
-      <header className="flex flex-wrap items-center justify-between gap-3 border-b border-hairline px-4 py-3">
-        <div className="flex items-center gap-3">
-          <h1 className="text-base font-semibold text-fg">Inbox</h1>
-          <nav aria-label="Inbox tabs" className="flex gap-1">
+      <div className="border-b border-hairline">
+        <ViewToolbar
+          title="Inbox"
+          titleHidden="below-sm"
+          actions={
+            <p className="hidden lg:block">
+              <kbd className="rounded border border-hairline px-1">j</kbd>/<kbd className="rounded border border-hairline px-1">k</kbd> move ·{" "}
+              <kbd className="rounded border border-hairline px-1">a</kbd> accept · <kbd className="rounded border border-hairline px-1">c</kbd> message ·{" "}
+              <kbd className="rounded border border-hairline px-1">d</kbd> dismiss · <kbd className="rounded border border-hairline px-1">o</kbd> open session
+            </p>
+          }
+        >
+          {/* One row: below `sm` it scrolls sideways rather than wrapping (the Menu button names the inbox there, so the title is sr-only). */}
+          <nav aria-label="Inbox tabs" className="flex min-w-0 gap-1 overflow-x-auto p-0.5 max-sm:flex-1">
             {TABS.map((t) => (
               <button
                 key={t.key}
                 type="button"
                 onClick={() => pickTab(t.key)}
                 aria-pressed={tab === t.key}
-                className={`rounded-lg px-3 py-1 text-xs font-medium focus:outline-none focus:ring-2 focus:ring-accent ${tab === t.key ? "bg-surface-strong text-fg" : "text-fg-muted hover:text-fg"}`}
+                className={`shrink-0 rounded-lg px-3 py-1 text-xs font-medium whitespace-nowrap focus:outline-none focus:ring-2 focus:ring-accent ${tab === t.key ? "bg-surface-strong text-fg" : "text-fg-muted hover:text-fg"}`}
               >
                 {t.label} <span className="ml-1 tabular-nums text-fg-muted">{counts[t.key]}</span>
               </button>
             ))}
           </nav>
-        </div>
-        <div className="flex items-center gap-3">
-          <p className="hidden text-xs text-fg-muted lg:block">
-            <kbd className="rounded border border-hairline px-1">j</kbd>/<kbd className="rounded border border-hairline px-1">k</kbd> move ·{" "}
-            <kbd className="rounded border border-hairline px-1">a</kbd> accept · <kbd className="rounded border border-hairline px-1">c</kbd> message ·{" "}
-            <kbd className="rounded border border-hairline px-1">d</kbd> dismiss · <kbd className="rounded border border-hairline px-1">o</kbd> open session
-          </p>
-          <ReviewQueuePill />
-        </div>
-      </header>
+        </ViewToolbar>
+      </div>
 
       {error !== null && (
         <p role="alert" className="mx-4 mt-3 rounded-xl border border-red-500/30 bg-red-500/10 px-4 py-2 text-sm text-red-300">
           {error}
         </p>
       )}
+      {relayStrips.map((s) => (
+        <RelayActionNotice key={s.actionId} action={s.action} pane={s.pane} onDismiss={() => setDismissed((prev) => new Set(prev).add(s.actionId))} />
+      ))}
 
       <div className="flex min-h-0 flex-1 flex-col md:flex-row">
         <div className="flex max-h-[40dvh] shrink-0 flex-col border-b border-hairline md:max-h-none md:w-[380px] md:border-b-0 md:border-r">
@@ -383,13 +458,55 @@ export function InboxView({ item: selectedKey, source }: { item: string | null; 
                 onRelease={release}
                 onSelect={(id) => go(id)}
                 onOpenSession={openSession}
-                onReload={load}
+                onReload={reloadChanged}
+                herdrMissing={herdrMissing}
+                relay={promptOf(selectedItem.id)}
               />
             )}
           </section>
         )}
       </div>
     </main>
+  );
+}
+
+/** How long a pending (or told) relay notice stays before it goes away by itself. */
+const RELAY_NOTICE_MS = 5_000;
+
+/** The strip for one pane prompt queued for the laptop relay (module header): `action` null until the relay read answers for it. */
+function RelayActionNotice({ action, pane, onDismiss }: { action: RelayActionView | null; pane: string | null; onDismiss: () => void }) {
+  const [expired, setExpired] = useState(false);
+  useEffect(() => {
+    const timer = window.setTimeout(() => setExpired(true), RELAY_NOTICE_MS);
+    return () => window.clearTimeout(timer);
+  }, []);
+  const notice = describeRelayPrompt(action, pane);
+  if (notice.tone === "error") {
+    return (
+      <div role="alert" data-relay-notice="error" className="mx-4 mt-3 flex items-start gap-3 rounded-xl border border-red-500/30 bg-red-500/10 px-4 py-2 text-sm text-red-300">
+        <span className="min-w-0 flex-1">{notice.text}</span>
+        <button type="button" onClick={onDismiss} className="min-h-11 shrink-0 rounded-md px-2 text-xs text-fg-muted hover:text-fg focus:outline-none focus:ring-2 focus:ring-accent sm:min-h-0">
+          Dismiss
+        </button>
+      </div>
+    );
+  }
+  if (expired) return null;
+  return (
+    <p role="status" data-relay-notice={notice.tone} className="mx-4 mt-3 rounded-xl border border-hairline bg-fg/[0.03] px-4 py-2 text-sm text-fg-muted">
+      {notice.text}
+    </p>
+  );
+}
+
+/** The selected item's relay notification, in the detail: pending, told, or the relay's error. */
+function RelayPromptLine({ action, pane }: { action: RelayActionView; pane: string | null }) {
+  const line = describeRelayPrompt(action, pane);
+  const tone = line.tone === "error" ? "border-red-500/30 bg-red-500/10 text-red-300" : line.tone === "pending" ? "border-amber-400/40 bg-amber-400/10 text-amber-200" : "border-hairline bg-fg/[0.03] text-fg-muted";
+  return (
+    <p data-relay-state={line.tone} className={`rounded-xl border px-3 py-2 text-sm ${tone}`}>
+      {line.text}
+    </p>
   );
 }
 
@@ -410,7 +527,10 @@ function RowButton({ row, active, now, candidates, onPick }: { row: Row; active:
             <span className="rounded-full border border-hairline px-2 py-0.5">{row.review.project}</span>
           </>
         ) : (
-          <span className="rounded-full border border-hairline px-2 py-0.5">{SOURCE_LABEL[row.item.source] ?? row.item.source}</span>
+          <>
+            <span className="rounded-full border border-hairline px-2 py-0.5">{SOURCE_LABEL[row.item.source] ?? row.item.source}</span>
+            {hangarOriginLabel(row.item) !== null && <span className="rounded-full border border-hairline px-2 py-0.5">{hangarOriginLabel(row.item)}</span>}
+          </>
         )}
         {row.priority <= 1 && row.kind === "inbox" && <span className="rounded-full bg-red-500/15 px-2 py-0.5 text-red-300">P{row.priority}</span>}
         {row.kind === "inbox" && row.item.options.length > 0 && <span>{row.item.options.length} options</span>}
@@ -458,9 +578,13 @@ interface InboxDetailProps {
   onSelect: (id: string) => void;
   onOpenSession: (item: Item) => Promise<SessionLinkResult>;
   onReload: () => Promise<void>;
+  /** The server has no herdr: a pane is told by the laptop relay, when it runs. */
+  herdrMissing: boolean;
+  /** The item's pane prompt queued for the laptop relay, open or finished in the last day; null when there is none. */
+  relay: RelayActionView | null;
 }
 
-function InboxDetail({ item, parent, candidates, now, messageRef, keyed, onDecide, onRelease, onSelect, onOpenSession, onReload }: InboxDetailProps) {
+function InboxDetail({ item, parent, candidates, now, messageRef, keyed, onDecide, onRelease, onSelect, onOpenSession, onReload, herdrMissing, relay }: InboxDetailProps) {
   const [message, setMessageState] = useState("");
   const [pending, setPending] = useState<"accept" | "changes" | null>(null);
   const [pendingOption, setPendingOption] = useState<string | null>(null);
@@ -553,8 +677,15 @@ function InboxDetail({ item, parent, candidates, now, messageRef, keyed, onDecid
     />
   );
 
+  const origin = hangarOriginLabel(item);
   const recipient =
-    item.pane !== null ? `Will prompt the session that queued it (pane ${item.pane}).` : "Accepted items are carried out by the inbox watcher (or /inbox-execute).";
+    item.hangarSession !== null
+      ? "Will be sent to the hangar session that filed it."
+      : item.pane !== null
+        ? herdrMissing
+          ? `Will prompt the session that queued it (pane ${item.pane}); the agent will be told when the laptop relay runs.`
+          : `Will prompt the session that queued it (pane ${item.pane}).`
+        : "Accepted items are carried out by the inbox watcher (or /inbox-execute).";
   const pendingIgnores = candidates.filter((c) => c.status === "pending" && (c.action === "ignore" || c.action === "none"));
 
   return (
@@ -567,6 +698,7 @@ function InboxDetail({ item, parent, candidates, now, messageRef, keyed, onDecid
       <header className="space-y-2">
         <div className="flex flex-wrap items-center gap-2 text-[11px] text-fg-muted">
           <span className="rounded-full border border-hairline px-2 py-0.5">{SOURCE_LABEL[item.source] ?? item.source}</span>
+          {origin !== null && <span className="rounded-full border border-hairline px-2 py-0.5">{origin}</span>}
           <span className={`rounded-full border px-2 py-0.5 ${item.status === "undigested" ? "border-amber-400/50 bg-amber-400/10 text-amber-200" : "border-hairline"}`}>{STATUS_LABEL[item.status]}</span>
           {item.verdict !== null && <span className="rounded-full border border-hairline px-2 py-0.5">verdict: {item.verdict.replaceAll("_", " ")}</span>}
           <span>{ago(item.receivedAt, now)}</span>
@@ -580,6 +712,8 @@ function InboxDetail({ item, parent, candidates, now, messageRef, keyed, onDecid
           </p>
         )}
       </header>
+
+      {relay !== null && <RelayPromptLine action={relay} pane={item.pane} />}
 
       {item.revision !== null && item.status === "pending" && (
         <p role="note" className="rounded-xl border border-accent/40 bg-accent/10 px-3 py-2 text-sm text-fg">
@@ -608,6 +742,8 @@ function InboxDetail({ item, parent, candidates, now, messageRef, keyed, onDecid
           </div>
         </section>
       )}
+
+      {item.hangarOutcome !== null && <HangarOutcomeBanner sessionId={item.hangarOutcome.sessionId} session={item.hangarOutcomeSession} />}
 
       <div className="space-y-5">
         {card !== null ? (
@@ -786,6 +922,34 @@ function InboxDetail({ item, parent, candidates, now, messageRef, keyed, onDecid
         )}
       </div>
     </article>
+  );
+}
+
+/** How much of the agent-written repo the banner shows (core's MAX_SHOWN_HANGAR_REPO). */
+const MAX_SHOWN_REPO = 80;
+
+/** The agent-written repo, capped and quoted as core's quoteHangarRepo does, so nothing in it reads as the banner's own words. */
+function quoteRepo(repo: string): string {
+  if (repo.length <= MAX_SHOWN_REPO) return JSON.stringify(repo);
+  const last = repo.charCodeAt(MAX_SHOWN_REPO - 2);
+  return JSON.stringify(`${repo.slice(0, last >= 0xd800 && last <= 0xdbff ? MAX_SHOWN_REPO - 2 : MAX_SHOWN_REPO - 1)}…`);
+}
+
+/** The banner text for an outcome request, from the binding's session id and the server's read of that session (null when it is gone). */
+export function hangarOutcomeBannerText(sessionId: string, session: Item["hangarOutcomeSession"]): string {
+  const short = sessionId.slice(0, 8);
+  if (session === null) return `Releases hangar session ${short}. Its current state couldn't be read; Accept or Table deletes its disk when hangar next checks in.`;
+  const which = `hangar session ${short} (repo ${quoteRepo(session.repo)}, ${session.state})`;
+  if (session.released) return `Hangar has already released ${which}: its disk is gone, so the outcome can't change.`;
+  if (!session.diskHeld) return `Releases ${which}. Hangar holds no disk for it, so Accept or Table releases it at once.`;
+  return `Releases ${which}. Accept or Table deletes its disk when hangar next checks in.`;
+}
+
+function HangarOutcomeBanner({ sessionId, session }: { sessionId: string; session: Item["hangarOutcomeSession"] }) {
+  return (
+    <p role="note" aria-label="What this decides" data-hangar-outcome-banner={sessionId} className="rounded-xl border border-amber-400/50 bg-amber-400/10 px-3 py-2 text-sm text-amber-100">
+      {hangarOutcomeBannerText(sessionId, session)}
+    </p>
   );
 }
 

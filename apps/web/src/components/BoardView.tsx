@@ -9,11 +9,26 @@
 // its renderer must be `board`; an unknown view and a view of another
 // renderer are empty states at this address, never redirects. No view at
 // all is a board of every registered project (board-visual-reviews, design.md
-// decision 3), so the review CLI's link needs no view id. The chips are the
-// view filter's `project` predicate, or every registered project when it
-// names none or there is no view (lib/boardRow.ts); the chosen set lives in
-// the address, so a toggle is a history push and a reload reproduces the
-// board.
+// decision 3), so the review CLI's link needs no view id. The offered
+// projects are the view filter's `project` predicate, or every registered
+// project when it names none or there is no view (lib/boardRow.ts). The
+// shell header (AppHeader.tsx, shared-nav-header) owns the project switcher,
+// which picks one of them or all, and the Board and Roadmap nav links that
+// replaced the board's own toggle; the choice lives in the address, so a
+// switch is a history push and a reload reproduces the board. An old link
+// naming several projects still shows them all; a switch drops the open
+// item. The board's own toolbar (ViewToolbar.tsx) below the header holds
+// Refresh, and a saved view's title — the only visible heading, since the
+// header's current nav link names the plain board. A lane header names its
+// epic's milestone (LaneMilestone.tsx), which the board read answers with
+// each epic.
+//
+// The board still reads the registry itself, on every board read, rather
+// than taking the shell's (ShellProjects.tsx): its offered projects must be
+// those the board read was made against, and each project's `lastIngest`
+// error — the per-project error list — must be as current as the cards. It
+// hands each answer to the shell (`reportRegistry`), so the header's
+// switcher picks up a newly registered project with the board.
 //
 // The drawer (board-visual-reviews, task 4.4): activating a card pushes its
 // external id as `item`; closing pushes the address without it and returns
@@ -34,11 +49,11 @@
 // it past 1 s), and reads never overlap: one requested while another runs
 // sets a dirty flag and exactly one follow-up runs after it, so sustained
 // writes cannot starve the board (lib/readScheduler.ts). The registration is
-// keyed on the view alone; a chip toggle re-reads on it (the chosen projects
-// live in a ref), and the previous board stays on screen, filtered to the
-// chosen chips and marked aria-busy, until the answer lands.
+// keyed on the view alone; a project switch re-reads on it (the chosen
+// projects live in a ref), and the previous board stays on screen, filtered
+// to the chosen projects and marked aria-busy, until the answer lands.
 //
-// The stream's state is shown by the review queue's pill in the header
+// The stream's state is shown by the review control in the shell header
 // (components/ReviewQueue.tsx), which replaced the board's own live label;
 // the per-project error list stays here. The shell's queue drawer and this
 // board's drawer are never open together (ReviewQueue.tsx says how); the
@@ -52,25 +67,26 @@ import {
   addHighlights,
   BOARD_COLUMN_ORDER,
   buildLanes,
-  chosenChips,
+  chosenProjects,
   filterProjects,
   nextHighlightExpiry,
-  offeredChips,
+  offeredProjects,
   pruneHighlights,
   readableProjects,
-  toggleChip,
   type BoardCardRow,
   type BoardLane,
   type Highlights,
 } from "../lib/boardRow.js";
+import { describeRefresh } from "../lib/relayAction.js";
 import { drawerProject } from "../lib/reviewDrawer.js";
-import { formatRoute, type BoardRoute, type GraphRoute } from "../lib/route.js";
+import { formatRoute, type BoardRoute } from "../lib/route.js";
 import { viewFilterOf, type ViewNode } from "../lib/viewFilter.js";
 import { trpc } from "../trpc.js";
 import { ReviewDrawer, useWideDrawer } from "./ReviewDrawer.js";
-import { ReviewQueuePill, storeDraft, useShellDrawer } from "./ReviewQueue.js";
-
-const GRAPH_HOME: GraphRoute = { view: "graph", q: null, types: [], node: null };
+import { LaneMilestone } from "./LaneMilestone.js";
+import { storeDraft, useShellDrawer } from "./ReviewQueue.js";
+import { useShellProjects } from "./ShellProjects.js";
+import { TOOLBAR_BUTTON, ViewToolbar } from "./ViewToolbar.js";
 
 type ViewState =
   | { kind: "loading" }
@@ -79,8 +95,8 @@ type ViewState =
   | { kind: "error"; message: string }
   | { kind: "ready"; forViewId: string | null; title: string; viewProjects: string[] | null };
 
-/** The board with no `view` in its address: every registered project. */
-const ALL_PROJECTS: ViewState = { kind: "ready", forViewId: null, title: "All projects", viewProjects: null };
+/** The board with no `view` in its address: every registered project. Its heading is for screen readers only (the header's Board link names it). */
+const ALL_PROJECTS: ViewState = { kind: "ready", forViewId: null, title: "Board", viewProjects: null };
 
 type BeadsProjectsAnswer = Awaited<ReturnType<typeof trpc.beadsProjects.query>>["projects"];
 type BoardAnswer = Awaited<ReturnType<typeof trpc.board.query>>;
@@ -127,6 +143,7 @@ export function BoardView({ viewId, projects, item }: BoardViewProps) {
   // Unsent drawer messages by item, shared with the shell's queue drawer, so
   // closing a drawer, switching cards, or switching drawers never drops one.
   const { open: shellDrawerOpen, drafts } = useShellDrawer();
+  const { reportRegistry } = useShellProjects();
   const projectsRef = useRef(projects);
   const appliedKeyRef = useRef(projects.join("\u0000"));
   const readRef = useRef<(() => void) | null>(null);
@@ -185,18 +202,22 @@ export function BoardView({ viewId, projects, item }: BoardViewProps) {
     async function readOnce() {
       const ids = [...pending];
       const address = projectsRef.current;
+      const registryRead = trpc.beadsProjects.query().then((reg) => {
+        if (!disposed) reportRegistry(reg.projects.map((p) => p.key));
+        return reg.projects;
+      });
       try {
         let registry: BeadsProjectsAnswer;
         let board: BoardData["board"];
         if (viewProjects !== null) {
-          // The chips are known without the registry, so both reads go out together.
-          const readable = readableProjects(chosenChips(offeredChips(viewProjects, []), address));
-          const [reg, b] = await Promise.all([trpc.beadsProjects.query(), readable.length > 0 ? trpc.board.query({ projects: readable }) : Promise.resolve(EMPTY_BOARD)]);
-          registry = reg.projects;
+          // The offered projects are known without the registry, so both reads go out together.
+          const readable = readableProjects(chosenProjects(offeredProjects(viewProjects, []), address));
+          const [reg, b] = await Promise.all([registryRead, readable.length > 0 ? trpc.board.query({ projects: readable }) : Promise.resolve(EMPTY_BOARD)]);
+          registry = reg;
           board = b;
         } else {
-          registry = (await trpc.beadsProjects.query()).projects;
-          const readable = readableProjects(chosenChips(offeredChips(null, registry.map((p) => p.key)), address));
+          registry = await registryRead;
+          const readable = readableProjects(chosenProjects(offeredProjects(null, registry.map((p) => p.key)), address));
           board = readable.length > 0 ? await trpc.board.query({ projects: readable }) : EMPTY_BOARD;
         }
         if (disposed) return;
@@ -253,7 +274,7 @@ export function BoardView({ viewId, projects, item }: BoardViewProps) {
     };
   }, [view?.forViewId]);
 
-  // A chip toggle re-reads on the live registration instead of re-registering.
+  // A project switch re-reads on the live registration instead of re-registering.
   useEffect(() => {
     if (appliedKeyRef.current === projectsKey) return;
     appliedKeyRef.current = projectsKey;
@@ -277,7 +298,7 @@ export function BoardView({ viewId, projects, item }: BoardViewProps) {
       const outcomes = await trpc.refreshBoard.mutate();
       const failed = outcomes.filter((o) => !o.ok);
       setEventErrors(new Map(failed.map((o) => [o.project, o.ok ? "" : o.error])));
-      setRefreshNote(failed.length > 0 ? `Refreshed; ${failed.length} failed.` : `Refreshed ${outcomes.length} project${outcomes.length === 1 ? "" : "s"}.`);
+      setRefreshNote(describeRefresh(outcomes.length, outcomes.filter((o) => "queued" in o).length, failed.length));
       readRef.current?.();
     } catch (err) {
       setRefreshNote(messageOf(err, "Refresh failed."));
@@ -286,10 +307,10 @@ export function BoardView({ viewId, projects, item }: BoardViewProps) {
     }
   }
 
-  const offered = view && data ? offeredChips(view.viewProjects, data.registry.map((p) => p.key)) : [];
-  const chosen = chosenChips(offered, projects);
+  const offered = view && data ? offeredProjects(view.viewProjects, data.registry.map((p) => p.key)) : [];
+  const chosen = chosenProjects(offered, projects);
 
-  // A hand-edited or stale address is rewritten to the canonical selection (chip order, empty when every chip is chosen).
+  // A hand-edited or stale address is rewritten to the canonical selection (offered order, empty when every offered project is chosen).
   const canonicalProjects = chosen.length === offered.length ? [] : chosen;
   const canonicalKey = canonicalProjects.join("\u0000");
   useEffect(() => {
@@ -308,11 +329,6 @@ export function BoardView({ viewId, projects, item }: BoardViewProps) {
   const epics = data ? data.board.epics : [];
   const lanes = buildLanes(cards, epics);
   const omitted = data ? Object.entries(data.board.omittedClosed).filter(([project]) => chosen.includes(project)) : [];
-
-  function toggleProject(key: string) {
-    if (chosen.length === 1 && chosen[0] === key) return;
-    navigate({ view: "board", viewId, projects: toggleChip(offered, projects, key), item }, "push");
-  }
 
   const route: BoardRoute = { view: "board", viewId, projects, item };
   const drawerOpen = view !== null && item !== null;
@@ -359,59 +375,24 @@ export function BoardView({ viewId, projects, item }: BoardViewProps) {
     });
   }
 
-  const heading = view ? view.title || "(untitled view)" : "Board";
+  // Only a saved view's title is a visible heading; the plain board's h1 is for screen readers (the header's Board link names it).
+  const heading = view && viewId !== null ? view.title || "(untitled view)" : null;
 
   return (
-    <main className={`flex h-dvh w-screen flex-col overflow-hidden ${drawerOpen || shellDrawerOpen ? "sm:pr-[492px]" : ""}`}>
+    <main className={`flex h-full w-screen flex-col overflow-hidden ${drawerOpen || shellDrawerOpen ? "sm:pr-[492px]" : ""}`}>
       <div aria-hidden="true" className="ambience pointer-events-none fixed inset-0 -z-10" />
-      <header inert={drawerOpen && !wide} className="glass m-3 mb-0 flex flex-wrap items-center gap-x-4 gap-y-2 p-3">
-        <h1 className="min-w-0 truncate text-base font-semibold text-fg">{heading}</h1>
-        {view && offered.length > 0 && (
-          <div role="group" aria-label="Projects" className="flex flex-wrap gap-1.5">
-            {offered.map((key) => {
-              const on = chosen.includes(key);
-              const locked = on && chosen.length === 1;
-              return (
-                <button
-                  key={key}
-                  type="button"
-                  aria-pressed={on}
-                  aria-disabled={locked ? "true" : undefined}
-                  title={locked ? "At least one project must stay selected" : undefined}
-                  onClick={() => toggleProject(key)}
-                  className={`min-h-11 rounded-full border px-2.5 py-0.5 text-xs focus:outline-none focus:ring-2 focus:ring-accent sm:min-h-0 ${locked ? "cursor-not-allowed " : ""}${
-                    on ? "border-accent bg-accent/20 text-fg" : "border-hairline text-fg-muted hover:bg-surface-strong"
-                  }`}
-                >
-                  {key}
-                </button>
-              );
-            })}
-          </div>
-        )}
-        <div className="ml-auto flex items-center gap-3 text-xs text-fg-muted">
-          <ReviewQueuePill />
-          {view && (
-            <button
-              type="button"
-              onClick={() => void refresh()}
-              disabled={refreshing}
-              className="min-h-11 rounded-lg border border-hairline px-3 py-1 font-medium sm:min-h-0 text-fg hover:bg-surface-strong focus:outline-none focus:ring-2 focus:ring-accent disabled:opacity-60"
-            >
-              {refreshing ? "Refreshing…" : "Refresh"}
-            </button>
-          )}
-          <a
-            href={formatRoute(GRAPH_HOME)}
-            onClick={(e) => openGraphHome(e)}
-            className="rounded text-sm text-accent hover:underline focus:outline-none focus:ring-2 focus:ring-accent"
-          >
-            Open the graph
-          </a>
-        </div>
-      </header>
+      <ViewToolbar
+        inert={drawerOpen && !wide}
+        title={heading ?? "Board"}
+        titleHidden={heading === null}
+        actions={
+          <button type="button" onClick={() => void refresh()} disabled={refreshing || view === null} className={TOOLBAR_BUTTON}>
+            {refreshing ? "Refreshing…" : "Refresh"}
+          </button>
+        }
+      />
 
-      <div inert={drawerOpen && !wide} className="flex min-h-0 flex-1 flex-col gap-3 p-3">
+      <div inert={drawerOpen && !wide} className="flex min-h-0 flex-1 flex-col gap-3 px-3 pb-3">
         {viewState.kind === "not-a-view" && <Empty>The address does not name a view.</Empty>}
         {viewState.kind === "wrong-renderer" && (
           <Empty>
@@ -504,12 +485,6 @@ export function BoardView({ viewId, projects, item }: BoardViewProps) {
   );
 }
 
-function openGraphHome(e: MouseEvent<HTMLAnchorElement>) {
-  if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
-  e.preventDefault();
-  navigate(GRAPH_HOME, "push");
-}
-
 function Empty({ children }: { children: ReactNode }) {
   return <p className="glass p-4 text-sm text-fg-muted">{children}</p>;
 }
@@ -551,6 +526,7 @@ function LaneSection({
             {open ? "▾" : "▸"}
           </span>
           <span className="truncate">{lane.title}</span>
+          {lane.milestone !== null && <LaneMilestone title={lane.milestone} />}
           {lane.status && <span className="shrink-0 rounded-full border border-hairline px-2 py-0.5 text-[11px] font-normal text-fg-muted">{lane.status}</span>}
           <span className="shrink-0 text-xs font-normal text-fg-muted">{lane.cardCount}</span>
         </button>

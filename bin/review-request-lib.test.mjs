@@ -9,6 +9,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   CHROME_APP_TAB_SCRIPT,
   MAX_BODY_WORDS,
+  MAX_VIDEO_BYTES,
   SUMMARY_WARN_CHARS,
   USAGE,
   apiBase,
@@ -21,11 +22,13 @@ import {
   socketFrom,
   parseArgs,
   parseJsonOutput,
+  previousRuns,
   requestReview,
   reviewMetadata,
   splitCard,
   summaryWarning,
   validateCard,
+  videoProblem,
 } from "./review-request-lib.mjs";
 
 const BREAKDOWN_ROOT = "/opt/breakdown";
@@ -81,6 +84,14 @@ describe("parseArgs", () => {
     assert.match(parseArgs(["scr-1", "--summary", "s", "--board-url", "nope", "a.png"]).error, /http\(s\) URL/);
     assert.ok(parseArgs(["scr-1", "--summary", "s", "--bogus", "a.png"]).error);
   });
+  it("takes the board URL from BREAKDOWN_UI unless --board-url is given, and checks both env URLs", () => {
+    const env = { BREAKDOWN_UI: "http://jetson.test:4310" };
+    assert.equal(parseArgs(["scr-1", "--summary", "s", "a.png"], env).args.boardUrl, "http://jetson.test:4310");
+    assert.equal(parseArgs(["scr-1", "card.md"], env).args.boardUrl, "http://jetson.test:4310");
+    assert.equal(parseArgs(["scr-1", "--summary", "s", "--board-url", "https://b.test", "a.png"], env).args.boardUrl, "https://b.test");
+    assert.match(parseArgs(["scr-1", "--summary", "s", "a.png"], { BREAKDOWN_UI: "nope" }).error, /^BREAKDOWN_UI must be an http\(s\) URL/);
+    assert.match(parseArgs(["scr-1", "--summary", "s", "a.png"], { BREAKDOWN_API: "ftp://x" }).error, /^BREAKDOWN_API must be an http\(s\) URL/);
+  });
 });
 
 describe("helpers", () => {
@@ -96,6 +107,10 @@ describe("helpers", () => {
     assert.equal(apiBase({ WEB_SERVER_PORT: "4313" }), "http://127.0.0.1:4313");
     assert.equal(apiBase({ WEB_SERVER_PORT: "4313@evil.test" }), "http://127.0.0.1:4310");
     assert.equal(apiBase({ WEB_SERVER_PORT: "" }), "http://127.0.0.1:4310");
+  });
+  it("apiBase prefers BREAKDOWN_API, without its trailing slash", () => {
+    assert.equal(apiBase({ BREAKDOWN_API: "http://jetson.test:4310/", WEB_SERVER_PORT: "4313" }), "http://jetson.test:4310");
+    assert.equal(apiBase({ BREAKDOWN_API: "" }), "http://127.0.0.1:4310");
   });
   it("findProject matches through a symlink", async () => {
     const tmp = await tempDir("rr-find-");
@@ -176,7 +191,7 @@ function fakeFetch(projects) {
 }
 
 /** Runs requestReview against fakes; `handlers` keys are `cmd arg0 arg1`, values a result or (args, n) => result. */
-async function harness(fx, { item, children = [], handlers = {}, env = { HERDR_PANE_ID: "w1:p2", HERDR_SOCKET_PATH: SOCKET }, fetch, argv, importYaml } = {}) {
+async function harness(fx, { item, children = [], handlers = {}, env = { HERDR_PANE_ID: "w1:p2", HERDR_SOCKET_PATH: SOCKET }, fetch, argv, importYaml, sleep } = {}) {
   const calls = [];
   const counts = {};
   const defaults = {
@@ -208,6 +223,7 @@ async function harness(fx, { item, children = [], handlers = {}, env = { HERDR_P
     warn: (l) => warn.push(l),
     breakdownRoot: BREAKDOWN_ROOT,
     ...(importYaml === undefined ? {} : { importYaml }),
+    ...(sleep === undefined ? {} : { sleep }),
   });
   return { result, calls, out, warn };
 }
@@ -269,6 +285,18 @@ describe("requestReview refusals", () => {
     await assertNothingFiled(fx, h);
   });
 
+  it("refuses an unreachable remote server, naming the URL but never the token", async () => {
+    const fx = await fixture();
+    const h = await harness(fx, {
+      env: { BREAKDOWN_API: "http://jetson.test:4310", BREAKDOWN_TOKEN: "bdt_secret" },
+      fetch: async () => ({ ok: false, status: 401, json: async () => ({}) }),
+    });
+    assert.deepEqual(h.warn, [
+      "review-request: cannot reach the breakdown server at http://jetson.test:4310/trpc/beadsProjects (HTTP 401). Check BREAKDOWN_API and BREAKDOWN_TOKEN and that the server is up, then retry. Nothing was filed.",
+    ]);
+    await assertNothingFiled(fx, h);
+  });
+
   it("refuses a missing item", async () => {
     const fx = await fixture();
     const h = await harness(fx, { handlers: { [`bd show ${ITEM}`]: fail(`Error: no issue found matching "${ITEM}"\nmore`) } });
@@ -325,7 +353,7 @@ describe("requestReview refusals", () => {
     };
     const h = await harness(fx, { handlers: { "git rev-parse --path-format=absolute": vanish } });
     assert.equal(h.warn.length, 1);
-    assert.match(h.warn[0], new RegExp(`^review-request: could not copy the images under ${fx.projectDir}: ENOENT.*b\\.png.*\\. Nothing was filed\\.$`));
+    assert.match(h.warn[0], new RegExp(`^review-request: could not copy the attachments under ${fx.projectDir}: ENOENT.*b\\.png.*\\. Nothing was filed\\.$`));
     await assertNothingFiled(fx, h);
   });
 
@@ -529,6 +557,36 @@ describe("requestReview writes", () => {
     ]);
   });
 
+  it("talks to a remote server with BREAKDOWN_API, BREAKDOWN_TOKEN and BREAKDOWN_UI; none set means local, no token", async () => {
+    const seen = [];
+    const recording = (projectPath) => async (url, init) => {
+      seen.push({ url, auth: init?.headers?.authorization });
+      return { ok: true, status: 200, json: async () => ({ result: { data: { projects: [{ key: "scratch", path: projectPath }] } } }) };
+    };
+    const local = await fixture();
+    const l = await harness(local, { fetch: recording(local.repo) });
+    assert.equal(l.result.exitCode, 0);
+    assert.deepEqual(seen, [{ url: "http://127.0.0.1:4310/trpc/beadsProjects", auth: undefined }]);
+
+    seen.length = 0;
+    const fx = await fixture();
+    const env = { HERDR_PANE_ID: "w1:p2", HERDR_SOCKET_PATH: SOCKET, BREAKDOWN_API: "http://jetson.test:4310/",
+      BREAKDOWN_TOKEN: "bdt_secret", BREAKDOWN_UI: "http://jetson.test:4310" };
+    const h = await harness(fx, { env, fetch: recording(fx.repo) });
+    assert.equal(h.result.exitCode, 0);
+    assert.deepEqual(seen[0], { url: "http://jetson.test:4310/trpc/beadsProjects", auth: "Bearer bdt_secret" });
+    // The images go up to the same host (remote media, below).
+    assert.equal(seen.length, 3);
+    for (const s of seen.slice(1)) {
+      assert.match(s.url, /^http:\/\/jetson\.test:4310\/review-uploads\/scratch\/scr-1\/[0-9a-f]{12}\/0[12]-[ab]\.png$/);
+      assert.equal(s.auth, "Bearer bdt_secret");
+    }
+    const link = `http://jetson.test:4310/board?project=scratch&item=${REVIEW}`;
+    assert.deepEqual(h.calls.find((c) => c.cmd === "open").args, ["-a", "Google Chrome", link]);
+    assert.ok(h.out.includes(`Board: ${link}`));
+    assert.equal([...h.out, ...h.warn, ...h.calls.flatMap((c) => c.args)].some((x) => String(x).includes("bdt_secret")), false);
+  });
+
   it("opens the board link when no app tab is open or Chrome is not running", async () => {
     const fx = await fixture();
     const h = await harness(fx, { handlers: { [PROBE_KEY]: ok("none\n") } });
@@ -635,7 +693,9 @@ const INVALID_REFUSALS = {
   "invalid-question-too-long.md": ["question: at most 140 characters, got 160", "several decisions? one card each: review-request scr-1 a.md b.md …", "Nothing was filed."],
   "invalid-repeated-option-id.md": ["options[1].id: A repeats options[0].id", "Nothing was filed."],
   "invalid-recommend-unknown.md": ['recommend: "D" names no option (options: A, B, C)', "Nothing was filed."],
-  "invalid-unknown-kind.md": ['attachments[0].kind: must be image, mermaid, or diff, got "video"', "Nothing was filed."],
+  "invalid-unknown-kind.md": ['attachments[0].kind: must be image, video, mermaid, or diff, got "pdf"', "Nothing was filed."],
+  "invalid-video-option-unknown.md": ['attachments[0].option: "C" names no option (options: A, B)', "Nothing was filed."],
+  "invalid-video-extension.md": ["attachments[0].path: not a video (mp4, webm): before.png", "Nothing was filed."],
   "invalid-unknown-key.md": ["recomend: unknown field (card fields: question, options, recommend, on_accept, attachments, key)", "Nothing was filed."],
   "invalid-body-over-budget.md": ["body: at most 300 words outside fenced blocks, got 315", "several decisions? one card each: review-request scr-1 a.md b.md …", "Nothing was filed."],
   "invalid-key.md": ['key: must be a lower-case letter or digit, then up to 39 lower-case letters, digits, _ or -; got "Has Spaces"', "Nothing was filed."],
@@ -716,16 +776,23 @@ describe("card fixtures", () => {
       const { body } = splitCard(await fs.readFile(cardFile, "utf8"));
       const create = callTo(h, "create").args;
       assert.equal(create[create.indexOf("-d") + 1], body === "" ? written.review.question : body);
-      const { question, images } = written.review;
+      const { question, images, attachments = [] } = written.review;
       assert.deepEqual(h.calls.find((c) => c.cmd === "herdr").args, [
         "notification", "show", `Review requested: scratch ${ITEM}`, "--body", question.slice(0, 200), "--sound", "request",
       ]);
-      assert.deepEqual((await fs.readdir(dir)).sort(), images.map((p) => path.basename(p)).sort());
-      for (const stored of images) {
-        const source = path.join(CARDS, path.basename(stored).replace(/^\d\d-/, ""));
-        assert.deepEqual(await fs.readFile(stored), await fs.readFile(source));
+      // Every stored path (images, videos, posters) is staged, and nothing else is; NN counts staged files in order.
+      const stored = attachments.flatMap((a) => [a.path, a.poster].filter((p) => p !== undefined));
+      assert.deepEqual(images, attachments.flatMap((a) => (a.kind === "image" ? [a.path] : [])));
+      assert.deepEqual(stored.map((p) => path.basename(p).slice(0, 3)), stored.map((_, i) => `${String(i + 1).padStart(2, "0")}-`));
+      assert.deepEqual((await fs.readdir(dir)).sort(), stored.map((p) => path.basename(p)).sort());
+      for (const file of stored) {
+        const source = path.join(CARDS, path.basename(file).replace(/^\d\d-/, ""));
+        assert.deepEqual(await fs.readFile(file), await fs.readFile(source));
       }
-      assert.equal(h.out[0], `Review ${REVIEW} filed for ${ITEM} in scratch (${images.length} image${images.length === 1 ? "" : "s"}).`);
+      const videos = attachments.filter((a) => a.kind === "video").length;
+      const plural = (n, noun) => `${n} ${noun}${n === 1 ? "" : "s"}`;
+      const media = videos === 0 ? plural(images.length, "image") : `${plural(images.length, "image")}, ${plural(videos, "video")}`;
+      assert.equal(h.out[0], `Review ${REVIEW} filed for ${ITEM} in scratch (${media}).`);
     });
   }
 
@@ -1136,6 +1203,159 @@ describe("card form", () => {
   });
 });
 
+// ---- Videos (video-review-attachments, design.md decisions 2 and 3) ----
+
+describe("videoProblem", () => {
+  const file = (size) => ({ isFile: () => true, size });
+  it("accepts an mp4 or webm up to 200 MB, any case of extension", () => {
+    assert.equal(MAX_VIDEO_BYTES, 200 * 2 ** 20);
+    assert.equal(videoProblem("reel.mp4", file(MAX_VIDEO_BYTES)), null);
+    assert.equal(videoProblem("cuts/reel.WEBM", file(1)), null);
+  });
+  it("names a missing file, a non-video, and a directory", () => {
+    assert.equal(videoProblem("gone.mp4", null), "video not found: gone.mp4");
+    assert.equal(videoProblem("reel.avi", file(1)), "not a video (mp4, webm): reel.avi");
+    assert.equal(videoProblem("reel.mp4", { isFile: () => false, size: 0 }), "not a video (mp4, webm): reel.mp4");
+  });
+  it("gives the remux command for a QuickTime file", () => {
+    assert.equal(videoProblem("reel.mov", file(1)), "not a video (mp4, webm): reel.mov; remux it: ffmpeg -i reel.mov -c copy reel.mp4");
+    assert.equal(videoProblem("cuts/Reel.MOV", file(1)), "not a video (mp4, webm): cuts/Reel.MOV; remux it: ffmpeg -i cuts/Reel.MOV -c copy cuts/Reel.mp4");
+  });
+  it("single-quotes a remux path a shell would split or expand, a quote inside it too", () => {
+    assert.equal(
+      videoProblem("my cut (1).mov", file(1)),
+      "not a video (mp4, webm): my cut (1).mov; remux it: ffmpeg -i 'my cut (1).mov' -c copy 'my cut (1).mp4'",
+    );
+    assert.equal(videoProblem("Bob's $cut.mov", file(1)), `not a video (mp4, webm): Bob's $cut.mov; remux it: ffmpeg -i 'Bob'\\''s $cut.mov' -c copy 'Bob'\\''s $cut.mp4'`);
+  });
+  it("names the size in MB, rounded up, over the cap", () => {
+    assert.equal(videoProblem("reel.mp4", file(MAX_VIDEO_BYTES + 1)), "video is 201 MB, over the 200 MB limit: reel.mp4");
+    assert.equal(videoProblem("reel.mp4", file(250 * 2 ** 20)), "video is 250 MB, over the 200 MB limit: reel.mp4");
+  });
+});
+
+describe("video attachments", () => {
+  /** A card under the caller worktree's `cards/`, with `files` (name → contents) written beside it. */
+  async function videoCard(fx, frontmatter, files = {}) {
+    const card = await writeCard(fx, `---\n${frontmatter}---\n`);
+    for (const [name, contents] of Object.entries(files)) await fs.writeFile(path.join(fx.worktree, "cards", name), contents);
+    return card;
+  }
+  const AB = "options:\n  - { id: A, label: a }\n  - { id: B, label: b }\n";
+
+  it("numbers staged files in attachment order, a poster after its video, and lists images alone as legacy images", async () => {
+    const fx = await fixture();
+    const card = await videoCard(
+      fx,
+      `question: Which cut?\n${AB}attachments:\n  - { kind: image, path: ../a.png }\n  - { kind: video, path: cut.mp4, poster: cut.jpg, caption: Cut, option: B }\n  - { kind: image, path: ../b.png }\n  - { kind: video, path: raw.webm }\n`,
+      { "cut.mp4": "V1", "cut.jpg": "P1", "raw.webm": "W1" },
+    );
+    const h = await harness(fx, { argv: [ITEM, card] });
+    assert.equal(h.result.exitCode, 0, h.warn.join("\n"));
+    const dir = path.join(fx.projectDir, REVIEW);
+    const { review } = JSON.parse(callTo(h, "update").args[3]);
+    assert.deepEqual(review.images, [path.join(dir, "01-a.png"), path.join(dir, "04-b.png")]);
+    assert.equal(
+      JSON.stringify(review.attachments),
+      JSON.stringify([
+        { kind: "image", path: path.join(dir, "01-a.png") },
+        { kind: "video", path: path.join(dir, "02-cut.mp4"), poster: path.join(dir, "03-cut.jpg"), caption: "Cut", option: "B" },
+        { kind: "image", path: path.join(dir, "04-b.png") },
+        { kind: "video", path: path.join(dir, "05-raw.webm") },
+      ]),
+    );
+    assert.deepEqual((await fs.readdir(dir)).sort(), ["01-a.png", "02-cut.mp4", "03-cut.jpg", "04-b.png", "05-raw.webm"]);
+    assert.equal(await fs.readFile(path.join(dir, "03-cut.jpg"), "utf8"), "P1");
+    assert.equal(h.out[0], `Review ${REVIEW} filed for ${ITEM} in scratch (2 images, 2 videos).`);
+  });
+
+  it("refuses a video over 200 MB naming its size, with nothing filed", async () => {
+    const fx = await fixture();
+    const card = await videoCard(fx, "question: Q?\nattachments:\n  - { kind: video, path: reel.mp4 }\n");
+    // Sparse: the size is what is checked, never the content.
+    await fs.truncate(await (async () => {
+      const file = path.join(fx.worktree, "cards", "reel.mp4");
+      await fs.writeFile(file, "");
+      return file;
+    })(), 250 * 2 ** 20);
+    const h = await harness(fx, { argv: [ITEM, card] });
+    assert.deepEqual(h.warn, ["review-request: attachments[0].path: video is 250 MB, over the 200 MB limit: reel.mp4", "review-request: Nothing was filed."]);
+    assert.deepEqual(h.calls, []);
+    await assertNothingFiled(fx, h);
+  });
+
+  const refusals = [
+    ["a missing video", "question: Q?\nattachments:\n  - { kind: video, path: gone.mp4 }\n", {}, ["attachments[0].path: video not found: gone.mp4"]],
+    [
+      "a QuickTime video, with the remux command",
+      "question: Q?\nattachments:\n  - { kind: video, path: reel.mov }\n",
+      { "reel.mov": "Q" },
+      ["attachments[0].path: not a video (mp4, webm): reel.mov; remux it: ffmpeg -i reel.mov -c copy reel.mp4"],
+    ],
+    ["a video path that is not text", "question: Q?\nattachments:\n  - { kind: video, path: [a] }\n", {}, ["attachments[0].path: must be the path of a video, relative to the card, got a list"]],
+    [
+      "a missing poster and a non-image poster",
+      "question: Q?\nattachments:\n  - { kind: video, path: v.mp4, poster: gone.jpg }\n  - { kind: video, path: v.mp4, poster: ../notes.txt }\n",
+      { "v.mp4": "V" },
+      ["attachments[0].poster: image not found: gone.jpg", "attachments[1].poster: not an image (png, jpg, jpeg, gif, webp): ../notes.txt"],
+    ],
+    ["an option without options", "question: Q?\nattachments:\n  - { kind: video, path: v.mp4, option: A }\n", { "v.mp4": "V" }, ["attachments[0].option: allowed only with options"]],
+    [
+      "an option that names no option",
+      `question: Q?\n${AB}attachments:\n  - { kind: video, path: v.mp4, option: C }\n`,
+      { "v.mp4": "V" },
+      ['attachments[0].option: "C" names no option (options: A, B)'],
+    ],
+    [
+      "a numeric option",
+      'question: Q?\noptions:\n  - { id: "1", label: a }\n  - { id: "2", label: b }\nattachments:\n  - { kind: video, path: v.mp4, option: 1 }\n',
+      { "v.mp4": "V" },
+      ['attachments[0].option: got the number 1; quote it: option: "1"'],
+    ],
+    [
+      "two videos naming one option",
+      `question: Q?\n${AB}attachments:\n  - { kind: video, path: v.mp4, option: A }\n  - { kind: mermaid, source: x }\n  - { kind: video, path: v.mp4, option: A }\n`,
+      { "v.mp4": "V" },
+      ["attachments[2].option: A already has a video (attachments[0])"],
+    ],
+    [
+      "option and pair together",
+      `question: Q?\n${AB}attachments:\n  - { kind: video, path: v.mp4, option: A, pair: before }\n`,
+      { "v.mp4": "V" },
+      ["attachments[0]: option and pair can't both be set"],
+    ],
+    [
+      "an option on an image",
+      `question: Q?\n${AB}attachments:\n  - { kind: image, path: ../a.png, option: A }\n`,
+      {},
+      ["attachments[0].option: not a field of an image attachment (fields: kind, path, caption, pair)"],
+    ],
+    [
+      "an unknown key on a video",
+      "question: Q?\nattachments:\n  - { kind: video, path: v.mp4, autoplay: true }\n",
+      { "v.mp4": "V" },
+      ["attachments[0].autoplay: not a field of a video attachment (fields: kind, path, poster, caption, pair, option)"],
+    ],
+  ];
+  for (const [what, frontmatter, files, problems] of refusals) {
+    it(`refuses ${what}, naming the field, before any lookup`, async () => {
+      const fx = await fixture();
+      const h = await harness(fx, { argv: [ITEM, await videoCard(fx, frontmatter, files)] });
+      assert.deepEqual(h.warn, [...problems, "Nothing was filed."].map((line) => `review-request: ${line}`));
+      assert.deepEqual(h.calls, []);
+      await assertNothingFiled(fx, h);
+    });
+  }
+
+  it("the image form takes no video", async () => {
+    const fx = await fixture();
+    await fs.writeFile(path.join(fx.worktree, "reel.mp4"), "V");
+    const h = await harness(fx, { argv: [ITEM, "--summary", "s", "reel.mp4"] });
+    assert.deepEqual(h.warn, ["review-request: not an image (png, jpg, jpeg, gif, webp): reel.mp4", "review-request: Nothing was filed."]);
+    await assertNothingFiled(fx, h);
+  });
+});
+
 describe("the image form never loads yaml", () => {
   it("never calls the yaml importer, filing or refusing", async () => {
     let imports = 0;
@@ -1440,5 +1660,190 @@ describe("card-first usage", () => {
     const h = await harness(fx, { argv: [ITEM, "--summary", "Decide: A or B? Rec: A", "01-card.png", "contact-sheet.png"] });
     assert.equal(h.result.exitCode, 0, h.warn.join("\n"));
     assert.deepEqual(h.warn, []);
+  });
+});
+
+describe("remote media (bd-d38.6)", () => {
+  const REMOTE = "http://jetson.test:4310";
+  const remoteEnv = { HERDR_PANE_ID: "w1:p2", HERDR_SOCKET_PATH: SOCKET, BREAKDOWN_API: REMOTE, BREAKDOWN_TOKEN: "bdt_secret" };
+  const RUN_URL = /^\/review-uploads\/scratch\/scr-1\/([0-9a-f]{12})(?:\/|$)/;
+
+  /** A fake remote host: `log` interleaves its requests with bd create/update, `sent` holds each PUT and DELETE. */
+  function remoteHost(fx, { put, del } = {}) {
+    const log = [];
+    const sent = [];
+    const fetch = async (url, init = {}) => {
+      const method = init.method ?? "GET";
+      const at = url.replace(REMOTE, "");
+      log.push(`${method} ${at}`);
+      if (method === "GET") return { ok: true, status: 200, json: async () => ({ result: { data: { projects: [{ key: "scratch", path: fx.repo }] } } }) };
+      sent.push({ method, url: at, headers: init.headers, redirect: init.redirect, body: init.body === undefined ? undefined : await init.body.text() });
+      const answer = (method === "PUT" ? put : del)?.(at, sent.length) ?? { status: 204 };
+      if (answer.throws) throw answer.throws;
+      return { ok: answer.status < 300, status: answer.status, headers: new Headers(answer.headers ?? {}), text: async () => answer.text ?? "" };
+    };
+    const handlers = {
+      "bd create --title": () => {
+        log.push("bd create");
+        return ok(JSON.stringify({ id: REVIEW, title: "Review: Board header" }));
+      },
+      [`bd update ${REVIEW}`]: () => {
+        log.push("bd update");
+        return ok();
+      },
+    };
+    return { log, sent, fetch, handlers };
+  }
+  const noSecret = (h) => assert.equal([...h.out, ...h.warn, ...h.calls.flatMap((c) => c.args)].some((x) => String(x).includes("bdt_secret")), false);
+
+  it("uploads every image before bd create and stores relative paths, copying nothing locally", async () => {
+    const fx = await fixture();
+    const host = remoteHost(fx);
+    const h = await harness(fx, { env: remoteEnv, fetch: host.fetch, handlers: host.handlers });
+    assert.equal(h.result.exitCode, 0, h.warn.join("\n"));
+    const run = RUN_URL.exec(host.sent[0].url)?.[1];
+    assert.ok(run);
+    assert.deepEqual(host.sent, [
+      { method: "PUT", url: `/review-uploads/scratch/scr-1/${run}/01-a.png`, headers: { authorization: "Bearer bdt_secret", "content-type": "image/png" }, redirect: "error", body: "A1" },
+      { method: "PUT", url: `/review-uploads/scratch/scr-1/${run}/02-b.png`, headers: { authorization: "Bearer bdt_secret", "content-type": "image/png" }, redirect: "error", body: "B1" },
+    ]);
+    assert.deepEqual(host.log, ["GET /trpc/beadsProjects", `PUT /review-uploads/scratch/scr-1/${run}/01-a.png`, `PUT /review-uploads/scratch/scr-1/${run}/02-b.png`, "bd create", "bd update"]);
+    assert.deepEqual(JSON.parse(callTo(h, "update").args[3]).review.images, [`scratch/scr-1/${run}/01-a.png`, `scratch/scr-1/${run}/02-b.png`]);
+    await assert.rejects(fs.stat(path.join(fx.home, ".local", "share", "breakdown", "reviews")), { code: "ENOENT" });
+    noSecret(h);
+  });
+
+  it("refuses with nothing filed when an upload fails, and removes the run", async () => {
+    const fx = await fixture();
+    const host = remoteHost(fx, { put: (at) => (at.endsWith("/02-b.png") ? { status: 413, text: "Too large\nmore" } : undefined) });
+    const h = await harness(fx, { env: remoteEnv, fetch: host.fetch, handlers: host.handlers });
+    await assertNothingFiled(fx, h);
+    assert.deepEqual(h.warn, [`review-request: could not upload the attachments to ${REMOTE}: 02-b.png: HTTP 413: Too large. Nothing was filed.`]);
+    const run = RUN_URL.exec(host.sent[0].url)[1];
+    assert.deepEqual(host.sent.filter((r) => r.method === "DELETE").map((r) => r.url), [`/review-uploads/scratch/scr-1/${run}`]);
+    noSecret(h);
+  });
+
+  it("retries a PUT after a 503 (Retry-After capped at 5 s) and a reset connection", async () => {
+    const fx = await fixture();
+    const reset = Object.assign(new TypeError("fetch failed"), { cause: { code: "ECONNRESET" } });
+    const answers = [{ status: 503, headers: { "retry-after": "9" } }, { status: 503, headers: { "retry-after": "1" } }, { throws: reset }];
+    const host = remoteHost(fx, { put: (_at, n) => answers[n - 1] });
+    const slept = [];
+    const h = await harness(fx, { env: remoteEnv, fetch: host.fetch, handlers: host.handlers, sleep: async (ms) => void slept.push(ms) });
+    assert.equal(h.result.exitCode, 0, h.warn.join("\n"));
+    assert.deepEqual(slept, [5000, 1000, 1000]);
+    assert.deepEqual(host.sent.map((r) => r.url.split("/").pop()), ["01-a.png", "01-a.png", "01-a.png", "01-a.png", "02-b.png"]);
+    assert.equal(host.sent.every((r) => r.body === (r.url.endsWith("01-a.png") ? "A1" : "B1")), true);
+  });
+
+  it("gives up after three retries, and prints the server's text without control characters", async () => {
+    const fx = await fixture();
+    const host = remoteHost(fx, { put: () => ({ status: 503, text: "Too many\u001b[31m up\u0085lo\u202eads\u2067\u0007\nsecond line" }) });
+    const h = await harness(fx, { env: remoteEnv, fetch: host.fetch, handlers: host.handlers, sleep: async () => {} });
+    await assertNothingFiled(fx, h);
+    assert.deepEqual(h.warn, [`review-request: could not upload the attachments to ${REMOTE}: 01-a.png: HTTP 503: Too many[31m uploads. Nothing was filed.`]);
+    assert.deepEqual(host.sent.map((r) => r.method), ["PUT", "PUT", "PUT", "PUT", "DELETE"]);
+  });
+
+  it("takes a 409 on a retried PUT as the earlier attempt's file, and waits 1 s for a blank or bad Retry-After", async () => {
+    const fx = await fixture();
+    const reset = Object.assign(new TypeError("fetch failed"), { cause: { code: "EPIPE" } });
+    const answers = [{ status: 503, headers: { "retry-after": "" } }, { status: 503, headers: { "retry-after": "soon" } }, { throws: reset }, { status: 409 }];
+    const host = remoteHost(fx, { put: (_at, n) => answers[n - 1] });
+    const slept = [];
+    const h = await harness(fx, { env: remoteEnv, fetch: host.fetch, handlers: host.handlers, sleep: async (ms) => void slept.push(ms) });
+    assert.equal(h.result.exitCode, 0, h.warn.join("\n"));
+    assert.deepEqual(slept, [1000, 1000, 1000]);
+    assert.deepEqual(host.sent.map((r) => `${r.method} ${r.url.split("/").pop()}`), ["PUT 01-a.png", "PUT 01-a.png", "PUT 01-a.png", "PUT 01-a.png", "PUT 02-b.png"]);
+  });
+
+  it("refuses a 409 on a first attempt", async () => {
+    const fx = await fixture();
+    const host = remoteHost(fx, { put: () => ({ status: 409, text: "Something else is in the way" }) });
+    const h = await harness(fx, { env: remoteEnv, fetch: host.fetch, handlers: host.handlers, sleep: async () => {} });
+    await assertNothingFiled(fx, h);
+    assert.match(h.warn[0], /01-a\.png: HTTP 409: Something else is in the way\. Nothing was filed\.$/);
+  });
+
+  it("never removes a run once bd update has been attempted, even when it fails", async () => {
+    const fx = await fixture();
+    const host = remoteHost(fx);
+    const h = await harness(fx, { env: remoteEnv, fetch: host.fetch, handlers: { ...host.handlers, [`bd update ${REVIEW}`]: fail("Error: database is locked") } });
+    assert.equal(h.result.exitCode, 1);
+    assert.deepEqual(host.sent.map((r) => r.method), ["PUT", "PUT"]);
+  });
+
+  it("removes the uploaded run when bd create fails", async () => {
+    const fx = await fixture();
+    const host = remoteHost(fx);
+    const h = await harness(fx, { env: remoteEnv, fetch: host.fetch, handlers: { ...host.handlers, "bd create --title": fail("Error: locked") } });
+    assert.equal(h.result.exitCode, 1);
+    const run = RUN_URL.exec(host.sent[0].url)[1];
+    assert.deepEqual(host.sent.map((r) => `${r.method} ${r.url}`), [
+      `PUT /review-uploads/scratch/scr-1/${run}/01-a.png`,
+      `PUT /review-uploads/scratch/scr-1/${run}/02-b.png`,
+      `DELETE /review-uploads/scratch/scr-1/${run}`,
+    ]);
+  });
+
+  it("on reuse removes only this item's earlier uploaded runs, after the update; a failed removal only warns", async () => {
+    const existing = {
+      id: REVIEW,
+      created_at: "2026-10-28T00:00:00Z",
+      labels: ["review"],
+      metadata: {
+        review: {
+          images: ["scratch/scr-1/old/01-a.png", "/Users/x/.local/share/breakdown/reviews/scratch/scr-1.1/01-a.png", "other/scr-1/zzz/01-a.png"],
+          summary: "old",
+        },
+      },
+    };
+    const item = { id: ITEM, title: "Board header", issue_type: "task", dependencies: [{ id: REVIEW, dependency_type: "blocks" }] };
+    const fx = await fixture();
+    const host = remoteHost(fx);
+    const h = await harness(fx, { env: remoteEnv, fetch: host.fetch, handlers: host.handlers, item, children: [existing] });
+    assert.equal(h.result.exitCode, 0, h.warn.join("\n"));
+    assert.deepEqual(host.sent.filter((r) => r.method === "DELETE").map((r) => r.url), ["/review-uploads/scratch/scr-1/old"]);
+    assert.deepEqual(host.log.slice(-2), ["bd update", "DELETE /review-uploads/scratch/scr-1/old"]);
+    assert.deepEqual(h.warn, []);
+
+    const failing = remoteHost(fx, { del: () => ({ status: 500 }) });
+    const again = await harness(fx, { env: remoteEnv, fetch: failing.fetch, handlers: failing.handlers, item, children: [existing] });
+    assert.equal(again.result.exitCode, 0);
+    assert.deepEqual(again.warn, ["review-request: could not remove earlier media scratch/scr-1/old on the server (HTTP 500)."]);
+  });
+
+  it("uploads a card's video and poster with their types and stores relative paths", async () => {
+    const fx = await fixture();
+    const card = await writeCard(fx, "---\nquestion: Which cut?\nattachments:\n  - { kind: video, path: cut.mp4, poster: cut.jpg }\n---\n");
+    await fs.writeFile(path.join(fx.worktree, "cards", "cut.mp4"), "V1");
+    await fs.writeFile(path.join(fx.worktree, "cards", "cut.jpg"), "P1");
+    const host = remoteHost(fx);
+    const h = await harness(fx, { env: remoteEnv, fetch: host.fetch, handlers: host.handlers, argv: [ITEM, card] });
+    assert.equal(h.result.exitCode, 0, h.warn.join("\n"));
+    const run = RUN_URL.exec(host.sent[0].url)[1];
+    assert.deepEqual(host.sent.map((r) => [r.url, r.headers["content-type"], r.body]), [
+      [`/review-uploads/scratch/scr-1/${run}/01-cut.mp4`, "video/mp4", "V1"],
+      [`/review-uploads/scratch/scr-1/${run}/02-cut.jpg`, "image/jpeg", "P1"],
+    ]);
+    assert.deepEqual(JSON.parse(callTo(h, "update").args[3]).review.attachments, [
+      { kind: "video", path: `scratch/scr-1/${run}/01-cut.mp4`, poster: `scratch/scr-1/${run}/02-cut.jpg` },
+    ]);
+  });
+
+  it("previousRuns collects this item's relative runs from images, paths, and posters, minus the kept run", () => {
+    const review = (recorded) => ({ metadata: { review: recorded } });
+    assert.deepEqual(previousRuns(review({ images: ["p/i/r1/01-a.png", "p/i/r2/02-b.png"] }), "p", "i", "r2"), ["r1"]);
+    assert.deepEqual(
+      previousRuns(review({ images: [], attachments: [{ kind: "video", path: "p/i/r3/01-v.mp4", poster: "p/i/r4/02-p.jpg" }, { kind: "diff", source: "+" }] }), "p", "i", "new"),
+      ["r3", "r4"],
+    );
+    assert.deepEqual(
+      previousRuns(review({ images: ["/abs/p/i/r1/01-a.png", "q/i/r1/01-a.png", "p/j/r1/01-a.png", "p/i/r1", "p/i/../01-a.png", "p/i/r1/x/01-a.png", 7] }), "p", "i", "new"),
+      [],
+    );
+    assert.deepEqual(previousRuns({}, "p", "i", "new"), []);
+    assert.deepEqual(previousRuns(null, "p", "i", "new"), []);
   });
 });

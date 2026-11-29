@@ -1,4 +1,5 @@
-// End-to-end coverage of the eight brain_* tools, driven through the real
+// End-to-end coverage of the brain_* tools (the hangar tools are in
+// hangar-tools.test.ts), driven through the real
 // MCP protocol (a Client talking to the Server built by createServer())
 // rather than by calling tool handlers directly — this is what actually
 // proves argument validation, tool advertisement, and error mapping work
@@ -133,11 +134,31 @@ const BOGUS_ID = "00000000-0000-0000-0000-000000000000";
 // --- Tool listing (spec: "No arbitrary SQL from the model", "Read-only mode") ---
 
 describe("tool listing", () => {
-  it("advertises all fourteen tools with object-shaped input schemas, and no SQL passthrough tool", async () => {
+  it("advertises all nineteen tools with object-shaped input schemas, and no SQL passthrough tool", async () => {
     const { client } = await connectClient();
     const { tools } = await client.listTools();
     const names = tools.map((t) => t.name).sort();
-    expect(names).toEqual(["brain_correct_transcript", "brain_get", "brain_history", "brain_link", "brain_list", "brain_map", "brain_merge", "brain_neighbors", "brain_ready", "brain_search", "brain_set_meeting_context", "brain_update_work_item", "brain_vocabulary", "brain_write"]);
+    expect(names).toEqual([
+      "brain_correct_transcript",
+      "brain_get",
+      "brain_hangar_outcome_request",
+      "brain_hangar_request",
+      "brain_hangar_sessions",
+      "brain_hangar_status",
+      "brain_history",
+      "brain_link",
+      "brain_list",
+      "brain_map",
+      "brain_merge",
+      "brain_neighbors",
+      "brain_ready",
+      "brain_register_project",
+      "brain_search",
+      "brain_set_meeting_context",
+      "brain_update_work_item",
+      "brain_vocabulary",
+      "brain_write",
+    ]);
     for (const tool of tools) {
       expect(tool.inputSchema.type).toBe("object");
     }
@@ -350,6 +371,21 @@ describe("brain_write", () => {
 
     const [run] = await db.select({ sourceSystem: ingestRuns.sourceSystem, actor: ingestRuns.actor }).from(ingestRuns).where(eq(ingestRuns.id, result.ingestRunId));
     expect(run).toEqual({ sourceSystem: "agent", actor: CLAUDE_CODE_ACTOR });
+  });
+
+  it("prefixes the actor with the token client bound to the session (\"<client> via <name> <version>\")", async () => {
+    const suffix = uniqueSuffix();
+    const { client } = await connectClient({ tokenClient: "worker-1" }, CLAUDE_CODE_CLIENT);
+    const result = parseText(
+      await client.callTool({
+        name: "brain_write",
+        arguments: { items: { nodeType: "doc", externalId: `token-actor-${suffix}`, sourceSystem: `mcp-actor-${suffix}`, content: "c" } },
+      }),
+    );
+    toolRunIds.push(result.ingestRunId);
+
+    const [run] = await db.select({ sourceSystem: ingestRuns.sourceSystem, actor: ingestRuns.actor }).from(ingestRuns).where(eq(ingestRuns.id, result.ingestRunId));
+    expect(run).toEqual({ sourceSystem: "agent", actor: `worker-1 via ${CLAUDE_CODE_ACTOR}` });
   });
 
   it("stores SQL-looking content as literal text and never executes it (spec: no arbitrary SQL from the model)", async () => {
@@ -671,11 +707,11 @@ describe("brain_history", () => {
 // --- Read-only mode (spec: "Read-only mode") -----------------------------------
 
 describe("read-only mode", () => {
-  it("does not advertise brain_write/brain_link/brain_merge", async () => {
+  it("does not advertise brain_write/brain_link/brain_merge/brain_update_work_item/brain_hangar_request/brain_hangar_outcome_request", async () => {
     const { client } = await connectClient({ readOnly: true });
     const { tools } = await client.listTools();
     const names = tools.map((t) => t.name).sort();
-    expect(names).toEqual(["brain_get", "brain_history", "brain_list", "brain_map", "brain_neighbors", "brain_ready", "brain_search", "brain_vocabulary"]);
+    expect(names).toEqual(["brain_get", "brain_hangar_sessions", "brain_hangar_status", "brain_history", "brain_list", "brain_map", "brain_neighbors", "brain_ready", "brain_search", "brain_vocabulary"]);
   });
 
   it("refuses brain_write with an explanatory error and persists nothing", async () => {
@@ -1088,6 +1124,16 @@ describe("event-time contract in brain_write", () => {
     expect(item.isError).toBe(true);
     expect(firstText(item)).toMatch(/invalid event time at batch index 0/);
     expect(firstText(item)).toMatch(/occurred_at \(got 1772611200000\)/);
+
+    // A work item's zoneless started_at is named by the work-item contract
+    // with the same item label (roadmap-milestones).
+    const dated = await client.callTool({
+      name: "brain_write",
+      arguments: { items: { nodeType: "work_item", sourceSystem: src, externalId: "wi-dated", title: "wi", metadata: { status: "open", started_at: "2026-11-15T10:00:00" } } },
+    });
+    expect(dated.isError).toBe(true);
+    expect(firstText(dated)).toContain(`invalid event time at batch index 0 (${src}/wi-dated): started_at (got "2026-11-15T10:00:00")`);
+    expect(firstText(dated)).toContain("Fix started_at on the named item");
 
     const persisted = await db.select({ id: nodes.id }).from(nodes).where(eq(nodes.sourceSystem, src));
     expect(persisted).toHaveLength(0);

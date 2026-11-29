@@ -1,7 +1,9 @@
 import { sql } from "drizzle-orm";
 import {
   type AnyPgColumn,
+  bigserial,
   check,
+  customType,
   index,
   integer,
   jsonb,
@@ -11,6 +13,7 @@ import {
   text,
   timestamp,
   unique,
+  uniqueIndex,
   uuid,
 } from "drizzle-orm/pg-core";
 
@@ -344,3 +347,178 @@ export const resolvedNodes = pgView("resolved_nodes", {
   createdAt: timestamp("created_at", { withTimezone: true }).notNull(),
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull(),
 }).existing();
+
+/** `bytea` as a Node `Buffer`; pg-core has no built-in builder for it. */
+const bytea = customType<{ data: Buffer; driverData: Buffer }>({
+  dataType() {
+    return "bytea";
+  },
+});
+
+/**
+ * `client_tokens` — per-client credentials for requests from off the local
+ * machine (tailnet-hosting, design decision 3). Only `sha256(token)` is
+ * stored; the token itself is printed once by the host-side CLI
+ * (packages/core/src/cli/token.ts) and never persisted. A slow hash is not
+ * needed: a token carries 256 bits of entropy.
+ *
+ * No tRPC procedure or MCP tool touches this table. Minting, listing, and
+ * revoking a credential is something only a command run on the host does,
+ * so no model can grant itself access.
+ *
+ * Revocation sets `revoked_at` rather than deleting, so the history stays;
+ * the partial unique index allows one live token per client while letting a
+ * revoked client be re-issued.
+ *
+ * `scope` says what a token may reach (design decision 9): `human` tokens
+ * (a phone, a laptop) are accepted by the web API and MCP, `agent` tokens
+ * (workers, a driver) by MCP and the agent procedures only, so a worker
+ * cannot decide its own inbox request, and the `hangar` token by the
+ * hangar endpoints only (hangar-queue decision 1), and the `relay` token
+ * (the laptop relay) by the relay endpoints only (laptop-relay decision 5).
+ * It has no default: every token states its scope.
+ *
+ * `session_id` binds a token to one `hangar_session` node (hangar-queue
+ * decision 4): a hangar claim mints it, scope `agent`, and the session
+ * ending revokes it. No foreign key: the node may later be merged or
+ * tombstoned, and the token's lifetime follows the session's state, not
+ * the row's existence. Only an `agent` token may carry one.
+ */
+export const CLIENT_TOKEN_SCOPES = ["human", "agent", "hangar", "relay"] as const;
+export type ClientTokenScope = (typeof CLIENT_TOKEN_SCOPES)[number];
+
+export const clientTokens = pgTable(
+  "client_tokens",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    client: text("client").notNull(),
+    tokenHash: bytea("token_hash").notNull().unique(),
+    scope: text("scope").$type<ClientTokenScope>().notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    lastUsedAt: timestamp("last_used_at", { withTimezone: true }),
+    revokedAt: timestamp("revoked_at", { withTimezone: true }),
+    sessionId: uuid("session_id"),
+  },
+  (table) => [
+    uniqueIndex("client_tokens_live_client_idx")
+      .on(table.client)
+      .where(sql`${table.revokedAt} IS NULL`),
+    index("client_tokens_session_id_idx").on(table.sessionId),
+    check("client_tokens_scope_check", sql`${table.scope} IN ('human', 'agent', 'hangar', 'relay')`),
+    check("client_tokens_session_scope_check", sql`${table.sessionId} IS NULL OR ${table.scope} = 'agent'`),
+  ],
+);
+
+/**
+ * `hangar_check_ins` — one row per hangar, upserted by every check-in and
+ * every claim (hangar-queue decision 3), so it never grows. Status is
+ * computed on read against the database's own `now()`: online while
+ * `now() - last_seen_at < 3 × interval_s`. Not a node: a check-in is
+ * liveness, not knowledge, and writing one as a revision every 30 s would
+ * bury every real change in the history.
+ */
+export const hangarCheckIns = pgTable("hangar_check_ins", {
+  hangar: text("hangar").primaryKey(),
+  lastSeenAt: timestamp("last_seen_at", { withTimezone: true }).notNull().defaultNow(),
+  version: text("version"),
+  // Stored as hangar sent it; parsed leniently on read (core hangar.ts
+  // `parseHangarCapacity`), so a field this app can't read is ignored.
+  capacity: jsonb("capacity"),
+  intervalS: integer("interval_s").notNull().default(30),
+  // The database's time the stored capacity arrived; null with no capacity.
+  // A claim moves `last_seen_at` only, never this or `capacity`.
+  capacityAt: timestamp("capacity_at", { withTimezone: true }),
+});
+
+/**
+ * `hangar_messages` — what a remote session is told (an inbox decision on
+ * an item it filed), read by the worker's long-poll with its session token
+ * (hangar-queue decision 3). The cursor is `id`: a read returns `id >
+ * after`, oldest first. An append takes a per-session advisory lock
+ * (packages/core/src/hangar.ts) so ids commit in order within a session
+ * and a cursor never skips one. `session_id` has no foreign key, like
+ * `client_tokens.session_id`. Kept after the session ends; cleanup is
+ * bd-d38.4's.
+ */
+export const hangarMessages = pgTable(
+  "hangar_messages",
+  {
+    id: bigserial("id", { mode: "number" }).primaryKey(),
+    sessionId: uuid("session_id").notNull(),
+    kind: text("kind").notNull(),
+    body: jsonb("body").notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [index("hangar_messages_session_id_id_idx").on(table.sessionId, table.id)],
+);
+
+/**
+ * `relay_actions` — host-binary work a Breakdown without `bd` or `herdr`
+ * queues for the laptop relay (laptop-relay decisions 1, 2, and 9). Rows,
+ * not nodes: bookkeeping, not knowledge, and a revision per state change
+ * would serve no reader. `payload` is validated data (packages/core/src/
+ * relay.ts), never a command string.
+ *
+ * State machine: queued → claimed → done | failed; a claim older than the
+ * reclaim window counts as queued again, in the claim's own predicate, so
+ * no sweeper runs. `attempts` counts claims; an action claimed three times
+ * without a report fails. The open index serves both the queued and the
+ * reclaim predicate. The open-target index makes a second pending action on
+ * the same project and issue a conflict (herdr prompts are excluded: two
+ * replies to one pane are two actions). The origin index serves the UI's
+ * per-item read: a card or inbox row's open or recent action.
+ */
+export const RELAY_ACTION_KINDS = ["review_decision", "herdr_prompt", "beads_reingest"] as const;
+export type RelayActionKind = (typeof RELAY_ACTION_KINDS)[number];
+export const RELAY_ACTION_STATES = ["queued", "claimed", "done", "failed"] as const;
+export type RelayActionState = (typeof RELAY_ACTION_STATES)[number];
+
+export const relayActions = pgTable(
+  "relay_actions",
+  {
+    id: bigserial("id", { mode: "number" }).primaryKey(),
+    kind: text("kind").$type<RelayActionKind>().notNull(),
+    payload: jsonb("payload").notNull(),
+    state: text("state").$type<RelayActionState>().notNull().default("queued"),
+    attempts: integer("attempts").notNull().default(0),
+    claimedBy: text("claimed_by"),
+    claimedAt: timestamp("claimed_at", { withTimezone: true }),
+    finishedAt: timestamp("finished_at", { withTimezone: true }),
+    result: jsonb("result"),
+    error: text("error"),
+    requestedBy: text("requested_by"),
+    // The review or inbox item, for the UI. No foreign key: the node may be
+    // merged away, and the action's history outlives it.
+    originNodeId: uuid("origin_node_id"),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    index("relay_actions_open_idx")
+      .on(table.createdAt, table.id)
+      .where(sql`${table.state} IN ('queued', 'claimed')`),
+    // A card or inbox reading its items' actions (core relay.ts `listRelayActionsForOrigins`).
+    index("relay_actions_origin_idx")
+      .on(table.originNodeId)
+      .where(sql`${table.originNodeId} IS NOT NULL`),
+    uniqueIndex("relay_actions_open_target_idx")
+      .on(table.kind, sql`(${table.payload}->>'project_key')`, sql`coalesce(${table.payload}->>'issue_id', '')`)
+      .where(sql`${table.state} IN ('queued', 'claimed') AND ${table.kind} <> 'herdr_prompt'`),
+    check("relay_actions_kind_check", sql`${table.kind} IN ('review_decision', 'herdr_prompt', 'beads_reingest')`),
+    check("relay_actions_state_check", sql`${table.state} IN ('queued', 'claimed', 'done', 'failed')`),
+  ],
+);
+
+/**
+ * `relay_check_ins` — one row per relay, upserted by every check-in and
+ * every claim, like `hangar_check_ins`. Status is computed on read against
+ * the database's `now()`: online while `now() - last_seen_at < 3 ×
+ * interval_s`.
+ */
+export const relayCheckIns = pgTable("relay_check_ins", {
+  relay: text("relay").primaryKey(),
+  lastSeenAt: timestamp("last_seen_at", { withTimezone: true }).notNull().defaultNow(),
+  version: text("version"),
+  intervalS: integer("interval_s").notNull().default(30),
+});

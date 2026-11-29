@@ -24,9 +24,36 @@
 // the key, a single card (and the image form, which writes no key) reuses
 // the newest keyless open review, as before keys existed; a multi-card call
 // never takes a keyless review, it warns about it.
+//
+// Videos (video-review-attachments, design.md decisions 2 and 3). A card
+// attachment may be `{ kind: video, path, poster?, caption?, pair?, option?
+// }`: an mp4 or webm of at most MAX_VIDEO_BYTES, an optional poster image,
+// and an optional `option` naming the card option the video is the cut of
+// (never with `pair`, at most one video per option). Videos and posters are
+// staged exactly as images are; a staged file's NN is its 1-based position
+// among every staged file in attachment order (an image's path, a video's
+// path, then that video's poster), so an image-only card numbers exactly as
+// before. The legacy `images` list holds image attachments only. The image
+// form takes images only; a video given there is "not an image".
+//
+// Remote media (bd-d38.6; openspec/changes/remote-review-media). With
+// BREAKDOWN_API set, the board's host is another machine, so nothing is
+// copied locally: after `check()` and before any `bd create`, each request's
+// files are PUT one at a time to `/review-uploads/<project>/<item-id>/<run>/
+// <NN-name>` (raw body, the token's Bearer header), and the review stores
+// those relative paths, which the server resolves against its media root.
+// `<run>` is fresh random hex per request, since the review id is not known
+// yet and a closed review keeps its media. A PUT is retried on a 503 or a
+// reset connection. A failed upload DELETEs its run and refuses with nothing
+// filed; a run whose `bd update` was never attempted is DELETEd on the way
+// out (an attempted one is kept: the update may have landed and still exited
+// non-zero); a refreshed review's earlier runs are DELETEd once the update
+// lands. Those DELETEs are best-effort: a failure warns and
+// changes no exit code. Without BREAKDOWN_API nothing changes.
 
+import { randomBytes } from "node:crypto";
 import fs from "node:fs/promises";
-import { realpathSync } from "node:fs";
+import { openAsBlob, realpathSync } from "node:fs";
 import path from "node:path";
 import { parseArgs as parseNodeArgs } from "node:util";
 
@@ -48,6 +75,16 @@ export const REVIEW_ROOT_PARTS = [".local", "share", "breakdown", "reviews"];
 export const DEFAULT_BOARD_URL = "http://localhost:5310";
 const DEFAULT_SERVER_PORT = "4310";
 const FETCH_TIMEOUT_MS = 5_000;
+/** Per uploaded file; the server's own request timeout is the same 300 s. */
+const UPLOAD_TIMEOUT_MS = 300_000;
+/** Retries of one PUT after a 503 (busy) or a reset connection. */
+const UPLOAD_RETRIES = 3;
+/** Cap on the wait a 503's Retry-After asks for. */
+const MAX_RETRY_WAIT_MS = 5_000;
+const RETRY_CODES = new Set(["EPIPE", "ECONNRESET"]);
+// Removed from the server's text before it is printed: C0 and C1 controls, and bidi overrides and isolates.
+// eslint-disable-next-line no-control-regex
+const UNPRINTABLE = /[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g;
 // The first character is never `-`, so an id cannot be read by bd as an option.
 const ITEM_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$/;
 const PORT = /^\d{1,5}$/;
@@ -59,6 +96,20 @@ const MAX_SOCKET_PATH = 512;
 // eslint-disable-next-line no-control-regex
 const CONTROL_CHAR = /[\u0000-\u001f\u007f]/;
 const IMAGE_EXTENSIONS = new Set([".png", ".jpg", ".jpeg", ".gif", ".webp"]);
+// Must agree with the content types apps/web/server/review-images.ts serves.
+const VIDEO_EXTENSIONS = new Set([".mp4", ".webm"]);
+/** A video attachment's size cap. Must equal MAX_REVIEW_UPLOAD_BYTES in apps/web/server/review-uploads.ts. */
+export const MAX_VIDEO_BYTES = 200 * 2 ** 20;
+// The Content-Type each upload is sent with; must agree with CONTENT_TYPES in apps/web/server/review-images.ts.
+export const MEDIA_TYPES = {
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".gif": "image/gif",
+  ".webp": "image/webp",
+  ".mp4": "video/mp4",
+  ".webm": "video/webm",
+};
 const MAX_SUMMARY = 2000;
 const MAX_IMAGES = 20;
 const MAX_TITLE = 120;
@@ -79,6 +130,7 @@ const CARD_KEYS = ["question", "options", "recommend", "on_accept", "attachments
 const OPTION_KEYS = ["id", "label", "what", "risk"];
 const ATTACHMENT_KEYS = {
   image: ["kind", "path", "caption", "pair"],
+  video: ["kind", "path", "poster", "caption", "pair", "option"],
   mermaid: ["kind", "source", "caption", "pair"],
   diff: ["kind", "source", "caption", "pair"],
 };
@@ -113,7 +165,7 @@ const NEW_REVIEW_ID_SUFFIX = `.${"9".repeat(15)}`;
  *   | { args: { itemId: string, summary: string, boardUrl: string, images: string[] } }
  *   | { args: { itemId: string, cardPaths: string[], boardUrl: string } }}
  */
-export function parseArgs(argv) {
+export function parseArgs(argv, env = {}) {
   let parsed;
   try {
     parsed = parseNodeArgs({
@@ -131,13 +183,14 @@ export function parseArgs(argv) {
   }
   const { values, positionals } = parsed;
   if (values.help) return { help: true };
+  if (env.BREAKDOWN_API && !isHttpUrl(env.BREAKDOWN_API)) return { error: `BREAKDOWN_API must be an http(s) URL: ${env.BREAKDOWN_API}` };
   const [itemId, ...images] = positionals;
   if (itemId === undefined) return { error: "missing <item-id>" };
   if (!ITEM_ID.test(itemId)) return { error: `not an issue id: ${itemId}` };
   if (values.summary === undefined && images.length > 0 && images.every((p) => p.endsWith(".md"))) {
     if (images.length > MAX_CARDS) return { error: `at most ${MAX_CARDS} cards in one call, got ${images.length}` };
-    const boardUrl = values["board-url"] ?? DEFAULT_BOARD_URL;
-    if (!isHttpUrl(boardUrl)) return { error: `--board-url must be an http(s) URL: ${boardUrl}` };
+    const boardUrl = values["board-url"] ?? (env.BREAKDOWN_UI || DEFAULT_BOARD_URL);
+    if (!isHttpUrl(boardUrl)) return { error: `${boardSource(values)} must be an http(s) URL: ${boardUrl}` };
     return { args: { itemId, cardPaths: images, boardUrl } };
   }
   if (values.summary === undefined && images.some((p) => p.endsWith(".md"))) {
@@ -148,10 +201,12 @@ export function parseArgs(argv) {
   if (summary.length > MAX_SUMMARY) return { error: `--summary is longer than ${MAX_SUMMARY} characters` };
   if (images.length === 0) return { error: "at least one image is required" };
   if (images.length > MAX_IMAGES) return { error: `at most ${MAX_IMAGES} images, got ${images.length}` };
-  const boardUrl = values["board-url"] ?? DEFAULT_BOARD_URL;
-  if (!isHttpUrl(boardUrl)) return { error: `--board-url must be an http(s) URL: ${boardUrl}` };
+  const boardUrl = values["board-url"] ?? (env.BREAKDOWN_UI || DEFAULT_BOARD_URL);
+  if (!isHttpUrl(boardUrl)) return { error: `${boardSource(values)} must be an http(s) URL: ${boardUrl}` };
   return { args: { itemId, summary, boardUrl, images } };
 }
+
+const boardSource = (values) => (values["board-url"] === undefined ? "BREAKDOWN_UI" : "--board-url");
 
 function isHttpUrl(value) {
   try {
@@ -162,7 +217,9 @@ function isHttpUrl(value) {
   }
 }
 
+/** $BREAKDOWN_API (validated by parseArgs), else the local server: the same names as bin/inbox. */
 export function apiBase(env) {
+  if (env.BREAKDOWN_API) return env.BREAKDOWN_API.replace(/\/+$/, "");
   const port = PORT.test(env.WEB_SERVER_PORT ?? "") ? env.WEB_SERVER_PORT : DEFAULT_SERVER_PORT;
   return `http://127.0.0.1:${port}`;
 }
@@ -178,6 +235,24 @@ export function imageProblem(imagePath, stat) {
   if (!stat.isFile() || !IMAGE_EXTENSIONS.has(path.extname(imagePath).toLowerCase())) {
     return `not an image (png, jpg, jpeg, gif, webp): ${imagePath}`;
   }
+  return null;
+}
+
+/** A path as one shell word for a command a person pastes: as is when plain, else single-quoted (a `'` inside as `'\''`). */
+function shellWord(text) {
+  return /^[A-Za-z0-9._/-]+$/.test(text) ? text : `'${text.replaceAll("'", "'\\''")}'`;
+}
+
+/** @param stat an fs.Stats for the path, or null when it does not exist. */
+export function videoProblem(videoPath, stat) {
+  if (stat === null) return `video not found: ${videoPath}`;
+  const ext = path.extname(videoPath).toLowerCase();
+  if (!stat.isFile() || !VIDEO_EXTENSIONS.has(ext)) {
+    // QuickTime holds the same H.264 an mp4 does, so a remux is lossless and instant.
+    const remux = ext === ".mov" ? `; remux it: ffmpeg -i ${shellWord(videoPath)} -c copy ${shellWord(`${videoPath.slice(0, -ext.length)}.mp4`)}` : "";
+    return `not a video (mp4, webm): ${videoPath}${remux}`;
+  }
+  if (stat.size > MAX_VIDEO_BYTES) return `video is ${Math.ceil(stat.size / 2 ** 20)} MB, over the ${MAX_VIDEO_BYTES / 2 ** 20} MB limit: ${videoPath}`;
   return null;
 }
 
@@ -329,9 +404,53 @@ function validateOnAccept(problems, raw) {
   return steps.length > 0 && steps.every((step) => step !== undefined) ? steps : undefined;
 }
 
-/** @returns {Promise<{ attachments: object[] | undefined, imagePaths: string[] }>} image paths absolute, in attachment order. */
-async function validateAttachments(problems, raw, cardDir) {
-  const none = { attachments: undefined, imagePaths: [] };
+/** A path field relative to the card, or null with the problem pushed when it is not text. */
+function cardPathField(problems, field, given, what) {
+  if (typeof given !== "string" || given.trim() === "" || given.includes("\u0000")) {
+    problems.push(`${field}: must be the path of ${what}, relative to the card, got ${given === undefined ? "nothing" : describe(given)}`);
+    return null;
+  }
+  return given;
+}
+
+/**
+ * A video attachment's `option` checked against the card's options: null
+ * with the problem pushed, or the id. `options` is the validated list, or
+ * undefined when the card has none or its options are already refused
+ * (then only "allowed only with options" can be said).
+ */
+function videoOption(problems, field, value, { hasOptions, options, videoOf }) {
+  if (!hasOptions) {
+    problems.push(`${field}: allowed only with options`);
+    return null;
+  }
+  const numeric = numericIdProblem(field, "option", value);
+  if (numeric) {
+    problems.push(numeric);
+    return null;
+  }
+  if (typeof value !== "string") {
+    problems.push(`${field}: must be an option id, got ${describe(value)}`);
+    return null;
+  }
+  if (options === undefined) return null;
+  if (!options.some((option) => option.id === value)) {
+    problems.push(`${field}: ${JSON.stringify(value)} names no option (options: ${options.map((o) => o.id).join(", ")})`);
+    return null;
+  }
+  if (videoOf.has(value)) {
+    problems.push(`${field}: ${value} already has a video (attachments[${videoOf.get(value)}])`);
+    return null;
+  }
+  return value;
+}
+
+/**
+ * @returns {Promise<{ attachments: object[] | undefined, stagedPaths: string[] }>} every file to stage, absolute, in
+ *   attachment order: an image's path; a video's path, then its poster.
+ */
+async function validateAttachments(problems, raw, cardDir, cardOptions) {
+  const none = { attachments: undefined, stagedPaths: [] };
   if (raw === undefined || raw === null) return none;
   if (!Array.isArray(raw)) {
     problems.push(`attachments: must be a list of at most ${MAX_ATTACHMENTS} attachments, got ${describe(raw)}`);
@@ -343,7 +462,8 @@ async function validateAttachments(problems, raw, cardDir) {
   }
   const before = problems.length;
   const attachments = [];
-  const imagePaths = [];
+  const stagedPaths = [];
+  const videoOf = new Map();
   for (const [index, attachment] of raw.entries()) {
     const field = `attachments[${index}]`;
     if (!isPlainObject(attachment)) {
@@ -352,7 +472,7 @@ async function validateAttachments(problems, raw, cardDir) {
     }
     const kind = attachment.kind;
     if (!Object.hasOwn(ATTACHMENT_KEYS, kind)) {
-      problems.push(`${field}.kind: must be image, mermaid, or diff, got ${kind === undefined ? "nothing" : describe(kind)}`);
+      problems.push(`${field}.kind: must be image, video, mermaid, or diff, got ${kind === undefined ? "nothing" : describe(kind)}`);
       continue;
     }
     unknownKeys(problems, `${field}.`, attachment, ATTACHMENT_KEYS[kind], `${kind === "image" ? "an" : "a"} ${kind} attachment`);
@@ -363,17 +483,42 @@ async function validateAttachments(problems, raw, cardDir) {
     }
     const extras = { ...(caption === undefined ? {} : { caption }), ...(pair === undefined || pair === null ? {} : { pair }) };
     if (kind === "image") {
-      const given = attachment.path;
-      if (typeof given !== "string" || given.trim() === "" || given.includes("\u0000")) {
-        problems.push(`${field}.path: must be the path of an image, relative to the card, got ${given === undefined ? "nothing" : describe(given)}`);
-        continue;
-      }
+      const given = cardPathField(problems, `${field}.path`, attachment.path, "an image");
+      if (given === null) continue;
       const abs = path.resolve(cardDir, given);
       const problem = imageProblem(given, await statOrNull(abs));
       if (problem) problems.push(`${field}.path: ${problem}`);
-      imagePaths.push(abs);
+      stagedPaths.push(abs);
       // The stored path replaces this one once the image is staged (cardReview).
       attachments.push({ kind, path: abs, ...extras });
+    } else if (kind === "video") {
+      const given = cardPathField(problems, `${field}.path`, attachment.path, "a video");
+      let abs = null;
+      if (given !== null) {
+        abs = path.resolve(cardDir, given);
+        const problem = videoProblem(given, await statOrNull(abs));
+        if (problem) problems.push(`${field}.path: ${problem}`);
+      }
+      let poster;
+      if (attachment.poster !== undefined && attachment.poster !== null) {
+        const givenPoster = cardPathField(problems, `${field}.poster`, attachment.poster, "an image");
+        if (givenPoster !== null) {
+          poster = path.resolve(cardDir, givenPoster);
+          const problem = imageProblem(givenPoster, await statOrNull(poster));
+          if (problem) problems.push(`${field}.poster: ${problem}`);
+        }
+      }
+      let option = null;
+      if (attachment.option !== undefined && attachment.option !== null) {
+        option = videoOption(problems, `${field}.option`, attachment.option, { ...cardOptions, videoOf });
+        if (option !== null) videoOf.set(option, index);
+        if (extras.pair !== undefined) problems.push(`${field}: option and pair can't both be set`);
+      }
+      if (abs === null) continue;
+      stagedPaths.push(abs);
+      if (poster !== undefined) stagedPaths.push(poster);
+      // The stored paths replace these once the files are staged (cardReview).
+      attachments.push({ kind, path: abs, ...(poster === undefined ? {} : { poster }), ...extras, ...(option === null ? {} : { option }) });
     } else {
       const source = attachment.source;
       if (typeof source !== "string" || source.trim() === "") {
@@ -387,7 +532,7 @@ async function validateAttachments(problems, raw, cardDir) {
     }
   }
   if (problems.length > before) return none;
-  return { attachments: attachments.length > 0 ? attachments : undefined, imagePaths };
+  return { attachments: attachments.length > 0 ? attachments : undefined, stagedPaths };
 }
 
 // A fence opener after its indent: three or more backticks or tildes; a backtick fence's info string holds no backtick.
@@ -465,13 +610,14 @@ export function countBodyWords(body) {
 /**
  * A parsed frontmatter value and body checked against the card contract,
  * every problem collected and named by its field. The card comes back in
- * the normalizer's key order, with image paths absolute (resolved against
- * `cardDir`); `problems` is empty when it may be filed.
+ * the normalizer's key order, with image, video, and poster paths absolute
+ * (resolved against `cardDir`) and listed in staging order in `stagedPaths`;
+ * `problems` is empty when it may be filed.
  */
 export async function validateCard(raw, body, cardDir) {
   const problems = [];
   if (!isPlainObject(raw)) {
-    return { problems: [`frontmatter: must be a mapping of card fields, got ${describe(raw)}`], card: null, imagePaths: [] };
+    return { problems: [`frontmatter: must be a mapping of card fields, got ${describe(raw)}`], card: null, stagedPaths: [] };
   }
   for (const key of Object.keys(raw)) {
     if (!CARD_KEYS.includes(key)) problems.push(`${key}: unknown field (card fields: ${CARD_KEYS.join(", ")})`);
@@ -494,7 +640,8 @@ export async function validateCard(raw, body, cardDir) {
   }
   const onAccept = validateOnAccept(problems, raw.on_accept);
   const key = validateKey(problems, raw.key);
-  const { attachments, imagePaths } = await validateAttachments(problems, raw.attachments, cardDir);
+  const hasOptions = raw.options !== undefined && raw.options !== null;
+  const { attachments, stagedPaths } = await validateAttachments(problems, raw.attachments, cardDir, { hasOptions, options });
   const bodyProblem = textProblem("body", body);
   if (bodyProblem) problems.push(bodyProblem);
   else if (body.length > MAX_BODY) problems.push(`body: at most ${MAX_BODY} characters, got ${body.length}`);
@@ -502,7 +649,7 @@ export async function validateCard(raw, body, cardDir) {
     const words = countBodyWords(body);
     if (words > MAX_BODY_WORDS) problems.push(`body: at most ${MAX_BODY_WORDS} words outside fenced blocks, got ${words}`);
   }
-  if (problems.length > 0) return { problems, card: null, imagePaths: [], key: undefined };
+  if (problems.length > 0) return { problems, card: null, stagedPaths: [], key: undefined };
   const card = {
     question,
     ...(options === undefined ? {} : { options }),
@@ -510,7 +657,7 @@ export async function validateCard(raw, body, cardDir) {
     ...(onAccept === undefined ? {} : { on_accept: onAccept }),
     ...(attachments === undefined ? {} : { attachments }),
   };
-  return { problems, card, imagePaths, key };
+  return { problems, card, stagedPaths, key };
 }
 
 const KEY_RULE = "a lower-case letter or digit, then up to 39 lower-case letters, digits, _ or -";
@@ -539,14 +686,20 @@ export function keyFromFilename(cardPath) {
 
 /**
  * The `review` value the card form writes: the legacy keys (`summary` = the
- * question, `images` = the stored image paths) and then the card, each image
- * attachment's path replaced by its stored path, in order.
+ * question, `images` = the stored image attachment paths) and then the card,
+ * each image, video, and poster path replaced by its stored path. `files` are
+ * the stored paths in staging order (validateAttachments' `stagedPaths`).
  */
-export function cardReview({ card, images, pane, socket = null, key = undefined }) {
+export function cardReview({ card, files, pane, socket = null, key = undefined }) {
   let next = 0;
-  const attachments = card.attachments?.map((attachment) =>
-    attachment.kind === "image" ? { ...attachment, path: images[next++] } : attachment,
-  );
+  const attachments = card.attachments?.map((attachment) => {
+    if (attachment.kind === "image") return { ...attachment, path: files[next++] };
+    if (attachment.kind !== "video") return attachment;
+    const stored = { ...attachment, path: files[next++] };
+    if (attachment.poster !== undefined) stored.poster = files[next++];
+    return stored;
+  });
+  const images = (attachments ?? []).flatMap((attachment) => (attachment.kind === "image" ? [attachment.path] : []));
   return {
     ...reviewMetadata({ images, pane, socket, summary: card.question }).review,
     ...(key === undefined ? {} : { key }),
@@ -641,10 +794,15 @@ function blocksOn(item, id) {
 
 class Refusal extends Error {}
 
-async function fetchProjects(fetchFn, url) {
+/** `authorization: Bearer $BREAKDOWN_TOKEN` when set: needed off loopback (a tailnet host). */
+export function authHeaders(env) {
+  return env.BREAKDOWN_TOKEN ? { authorization: `Bearer ${env.BREAKDOWN_TOKEN}` } : {};
+}
+
+async function fetchProjects(fetchFn, url, headers = {}) {
   let response;
   try {
-    response = await fetchFn(url, { signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
+    response = await fetchFn(url, { headers, signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
   } catch (err) {
     if (err?.name === "TimeoutError") throw new Error(`no answer within ${FETCH_TIMEOUT_MS / 1000} s`);
     throw new Error(err?.cause?.code ?? err?.cause?.message ?? err?.message ?? String(err));
@@ -720,11 +878,12 @@ async function showInChrome(deps, boardUrl, link) {
 /**
  * @param deps {{ argv: string[], cwd: string, env: Record<string, string|undefined>, homedir: string,
  *   run: (cmd: string, args: string[], opts: { cwd: string }) => Promise<{ code: number, stdout: string, stderr: string }>,
- *   fetch: typeof fetch, out: (line: string) => void, warn: (line: string) => void, breakdownRoot: string }}
+ *   fetch: typeof fetch, out: (line: string) => void, warn: (line: string) => void, breakdownRoot: string,
+ *   sleep?: (ms: number) => Promise<void> }}
  * @returns {Promise<{ exitCode: number }>}
  */
 export async function requestReview(deps) {
-  const parsed = parseArgs(deps.argv);
+  const parsed = parseArgs(deps.argv, deps.env);
   if ("help" in parsed) {
     deps.out(USAGE);
     return { exitCode: 0 };
@@ -743,7 +902,10 @@ export async function requestReview(deps) {
     for (const [index, request] of requests.entries()) {
       if (request.card) checkCardSize(deps, request, { project: plan.project, existing: chosen[index] });
     }
-    for (const request of requests) stagedAll.push(await stageImages(deps, plan.project.key, request.images));
+    const remote = Boolean(deps.env.BREAKDOWN_API);
+    for (const request of requests) {
+      stagedAll.push(remote ? await uploadFiles(deps, plan.project.key, request.itemId, request.files) : await stageFiles(deps, plan.project.key, request.files));
+    }
     const result = await fileAll(deps, requests, plan, chosen, stagedAll);
     if (result.exitCode === 0 && "summary" in parsed.args) {
       const warning = summaryWarning(parsed.args, deps.breakdownRoot);
@@ -755,8 +917,11 @@ export async function requestReview(deps) {
     for (const line of message.split("\n")) deps.warn(PREFIX + line);
     return { exitCode: 1 };
   } finally {
-    // Already gone once the images were moved into place; on any other path nothing may be left behind.
-    for (const staged of stagedAll) await fs.rm(staged.dir, { recursive: true, force: true });
+    // Already gone once the files were moved into place; on any other path nothing may be left behind.
+    for (const staged of stagedAll) {
+      if (!staged.remote) await fs.rm(staged.dir, { recursive: true, force: true });
+      else if (!staged.committed) await removeRun(deps, staged, staged.run, "uploaded");
+    }
   }
 }
 
@@ -771,9 +936,10 @@ export function summaryWarning({ itemId, summary }, breakdownRoot) {
 }
 
 /**
- * What `write` files, from either form: `images` as given (resolved against
- * the cwd when staged), `description` for the bead, `headline` for the
- * notification and the update comment, and the validated card or null.
+ * What `write` files, from either form: `files` to stage as given (resolved
+ * against the cwd when staged), `counts` of images and videos for the closing
+ * line, `description` for the bead, `headline` for the notification and the
+ * update comment, and the validated card or null.
  */
 async function imageRequest(deps, args) {
   const problems = [];
@@ -783,7 +949,7 @@ async function imageRequest(deps, args) {
   }
   if (problems.length > 0) throw new Refusal([...problems, "Nothing was filed."].join("\n"));
   const { itemId, boardUrl, images, summary } = args;
-  return { itemId, boardUrl, images, description: summary, headline: summary, card: null };
+  return { itemId, boardUrl, files: images, counts: { images: images.length, videos: 0 }, description: summary, headline: summary, card: null };
 }
 
 async function readCardRequest(deps, args) {
@@ -824,7 +990,7 @@ async function readCardRequest(deps, args) {
     );
     throw new Refusal(`frontmatter: not valid YAML: ${where}. Nothing was filed.`);
   }
-  const { problems, card, imagePaths, key: given } = await validateCard(raw, split.body, path.dirname(cardFile));
+  const { problems, card, stagedPaths, key: given } = await validateCard(raw, split.body, path.dirname(cardFile));
   const key = given ?? keyFromFilename(args.cardPath);
   if (problems.length === 0 && key === null) {
     problems.push(`key: the filename ${path.basename(args.cardPath)} gives no usable key; set one in the frontmatter (${KEY_RULE})`);
@@ -835,7 +1001,11 @@ async function readCardRequest(deps, args) {
     itemId: args.itemId,
     boardUrl: args.boardUrl,
     cardPath: args.cardPath,
-    images: imagePaths,
+    files: stagedPaths,
+    counts: {
+      images: (card.attachments ?? []).filter((a) => a.kind === "image").length,
+      videos: (card.attachments ?? []).filter((a) => a.kind === "video").length,
+    },
     description: split.body === "" ? card.question : split.body,
     headline: card.question,
     card,
@@ -894,8 +1064,8 @@ function firstLineOf(text) {
 function checkCardSize(deps, request, { project, existing }) {
   const id = existing ? existing.review.id : `${request.itemId}${NEW_REVIEW_ID_SUFFIX}`;
   const dir = path.join(reviewDir(deps.homedir, project.key), id);
-  const images = request.images.map((given, index) => path.join(dir, copiedName(index, given)));
-  const review = cardReview({ card: request.card, images, pane: paneFrom(deps.env), socket: socketFrom(deps.env), key: request.key });
+  const files = request.files.map((given, index) => path.join(dir, copiedName(index, given)));
+  const review = cardReview({ card: request.card, files, pane: paneFrom(deps.env), socket: socketFrom(deps.env), key: request.key });
   // The normalizer writes `pane: null` when there is none; count it as it will be stored.
   const size = JSON.stringify({ pane: null, ...review }).length;
   if (size > MAX_REVIEW_JSON) {
@@ -919,11 +1089,12 @@ async function check(deps, args) {
   const api = apiBase(deps.env);
   let projects;
   try {
-    projects = await fetchProjects(deps.fetch, `${api}/trpc/beadsProjects`);
+    projects = await fetchProjects(deps.fetch, `${api}/trpc/beadsProjects`, authHeaders(deps.env));
   } catch (err) {
-    throw new Refusal(
-      `cannot reach the breakdown server at ${api}/trpc/beadsProjects (${err.message}). Start it with \`pnpm dev\` in ${deps.breakdownRoot}, then retry. Nothing was filed.`,
-    );
+    const fix = deps.env.BREAKDOWN_API
+      ? "Check BREAKDOWN_API and BREAKDOWN_TOKEN and that the server is up"
+      : `Start it with \`pnpm dev\` in ${deps.breakdownRoot}`;
+    throw new Refusal(`cannot reach the breakdown server at ${api}/trpc/beadsProjects (${err.message}). ${fix}, then retry. Nothing was filed.`);
   }
   const project = findProject(projects, realMain);
   if (!project) {
@@ -969,15 +1140,15 @@ async function check(deps, args) {
   return { project, item, children, bdCwd };
 }
 
-/** Copies the images before any bead is filed, so a copy failure refuses with nothing filed. */
-async function stageImages(deps, key, images) {
+/** Copies the images, videos, and posters before any bead is filed, so a copy failure refuses with nothing filed. */
+async function stageFiles(deps, key, files) {
   const projectDir = reviewDir(deps.homedir, key);
   let dir = null;
   try {
     await fs.mkdir(projectDir, { recursive: true });
     dir = await fs.mkdtemp(path.join(projectDir, `.staging-${process.pid}-`));
     const names = [];
-    for (const [index, given] of images.entries()) {
+    for (const [index, given] of files.entries()) {
       const name = copiedName(index, given);
       await fs.copyFile(path.resolve(deps.cwd, given), path.join(dir, name));
       names.push(name);
@@ -985,11 +1156,121 @@ async function stageImages(deps, key, images) {
     return { dir, names };
   } catch (err) {
     if (dir) await fs.rm(dir, { recursive: true, force: true });
-    throw new Refusal(`could not copy the images under ${projectDir}: ${err.message}. Nothing was filed.`);
+    throw new Refusal(`could not copy the attachments under ${projectDir}: ${err.message}. Nothing was filed.`);
   }
 }
 
-/** Swaps the staged images in as the bead's directory; the previous images stay until the new ones are in place. */
+/** Why a fetch threw, in a few words: a timeout, else the socket's error code. Never a header. */
+function fetchFailure(err, timeoutMs) {
+  if (err?.name === "TimeoutError") return `no answer within ${timeoutMs / 1000} s`;
+  return err?.cause?.code ?? err?.cause?.message ?? err?.message ?? String(err);
+}
+
+function runUrl(deps, { projectKey, itemId }, run) {
+  return `${apiBase(deps.env)}/review-uploads/${projectKey}/${itemId}/${run}`;
+}
+
+/** DELETEs one run on the server: null when done, else why not. */
+async function deleteRun(deps, owner, run) {
+  try {
+    const response = await deps.fetch(runUrl(deps, owner, run), {
+      method: "DELETE",
+      headers: authHeaders(deps.env),
+      redirect: "error",
+      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+    });
+    return response.ok ? null : `HTTP ${response.status}`;
+  } catch (err) {
+    return fetchFailure(err, FETCH_TIMEOUT_MS);
+  }
+}
+
+/** deleteRun, warning on failure (best-effort; module header). */
+async function removeRun(deps, owner, run, which) {
+  const why = await deleteRun(deps, owner, run);
+  if (why !== null) deps.warn(`${PREFIX}could not remove ${which} media ${owner.projectKey}/${owner.itemId}/${run} on the server (${why}).`);
+}
+
+/**
+ * One PUT, retried up to UPLOAD_RETRIES times on a 503 (after its
+ * Retry-After, at most MAX_RETRY_WAIT_MS) or a reset connection: null once
+ * stored, else why not. A 409 on a retry counts as stored. The server's
+ * text is cut to one line, UNPRINTABLE removed, before it is ever printed.
+ */
+async function putFile(deps, url, name, file) {
+  const sleep = deps.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
+  for (let attempt = 0; ; attempt++) {
+    let retryAfterMs = 1_000;
+    let why;
+    try {
+      const response = await deps.fetch(url, {
+        method: "PUT",
+        headers: { ...authHeaders(deps.env), "content-type": MEDIA_TYPES[path.extname(name).toLowerCase()] },
+        body: await openAsBlob(file),
+        redirect: "error",
+        signal: AbortSignal.timeout(UPLOAD_TIMEOUT_MS),
+      });
+      if (response.ok) return null;
+      // The run is fresh and this token's: a 409 on a retry is the earlier attempt's file, whose 204 was lost.
+      if (attempt > 0 && response.status === 409) return null;
+      const detail = (await response.text().catch(() => "")).trim().split("\n")[0].replace(UNPRINTABLE, "").slice(0, 200);
+      why = `HTTP ${response.status}${detail ? `: ${detail}` : ""}`;
+      if (response.status !== 503) return why;
+      const header = response.headers?.get?.("retry-after");
+      const seconds = header ? Number(header) : NaN;
+      if (Number.isFinite(seconds) && seconds >= 0) retryAfterMs = seconds * 1000;
+    } catch (err) {
+      why = fetchFailure(err, UPLOAD_TIMEOUT_MS);
+      if (!RETRY_CODES.has(err?.cause?.code ?? err?.code)) return why;
+    }
+    if (attempt === UPLOAD_RETRIES) return why;
+    await sleep(Math.min(retryAfterMs, MAX_RETRY_WAIT_MS));
+  }
+}
+
+/**
+ * Uploads one request's files, in order, to a fresh run on the server
+ * (module header); a failure DELETEs the run and refuses with nothing filed.
+ * The stored paths are relative to the server's media root.
+ */
+async function uploadFiles(deps, projectKey, itemId, files) {
+  const owner = { projectKey, itemId };
+  const run = randomBytes(6).toString("hex");
+  const stored = [];
+  for (const [index, given] of files.entries()) {
+    const name = copiedName(index, given);
+    const why = await putFile(deps, `${runUrl(deps, owner, run)}/${name}`, name, path.resolve(deps.cwd, given));
+    if (why !== null) {
+      await removeRun(deps, owner, run, "uploaded");
+      throw new Refusal(`could not upload the attachments to ${apiBase(deps.env)}: ${name}: ${why}. Nothing was filed.`);
+    }
+    stored.push(`${projectKey}/${itemId}/${run}/${name}`);
+  }
+  return { remote: true, projectKey, itemId, run, stored, committed: false };
+}
+
+/**
+ * The runs of this item's uploaded media a review records, other than
+ * `keepRun`: every relative image, attachment path, and poster shaped
+ * `<projectKey>/<itemId>/<run>/<name>`. Absolute (local) paths are skipped.
+ */
+export function previousRuns(review, projectKey, itemId, keepRun) {
+  const recorded = review?.metadata?.review;
+  const paths = [
+    ...(Array.isArray(recorded?.images) ? recorded.images : []),
+    ...(Array.isArray(recorded?.attachments) ? recorded.attachments.flatMap((a) => [a?.path, a?.poster]) : []),
+  ];
+  const runs = new Set();
+  for (const stored of paths) {
+    if (typeof stored !== "string") continue;
+    const parts = stored.split("/");
+    if (parts.length !== 4 || parts[0] !== projectKey || parts[1] !== itemId || !parts.every((part) => SAFE_SEGMENT.test(part))) continue;
+    if (parts[2] !== keepRun) runs.add(parts[2]);
+  }
+  return [...runs];
+}
+
+/** Swaps the staged files in as the bead's directory; the previous files stay until the new ones are in place. */
 async function placeImages(deps, key, id, staged) {
   const projectDir = reviewDir(deps.homedir, key);
   const finalDir = path.join(projectDir, id);
@@ -1078,23 +1359,34 @@ async function fileOne(deps, request, { project, item, bdCwd }, existing, staged
   const id = review.id;
   const partial = (step, detail) => ({ ok: false, id, filedNothing: false, message: `review ${id} was filed but ${step} failed: ${detail}.` });
 
-  if (!SAFE_SEGMENT.test(id)) return partial("moving images into place", `issue id ${JSON.stringify(id)} is not a directory name`);
   let stored;
-  try {
-    stored = await placeImages(deps, project.key, id, staged);
-  } catch (err) {
-    return partial("moving images into place", err.message);
+  if (staged.remote) {
+    stored = staged.stored;
+  } else {
+    if (!SAFE_SEGMENT.test(id)) return partial("moving images into place", `issue id ${JSON.stringify(id)} is not a directory name`);
+    try {
+      stored = await placeImages(deps, project.key, id, staged);
+    } catch (err) {
+      return partial("moving images into place", err.message);
+    }
   }
 
   const metadata = request.card
-    ? { review: cardReview({ card: request.card, images: stored, pane, socket, key: request.key }) }
+    ? { review: cardReview({ card: request.card, files: stored, pane, socket, key: request.key }) }
     : reviewMetadata({ images: stored, pane, socket, summary: request.headline });
   const updateArgs = ["update", id, "--metadata", JSON.stringify(metadata)];
   if (existing) updateArgs.push("--description", request.description);
   if (existing && (review.labels ?? []).includes(CHANGES_LABEL)) updateArgs.push("--remove-label", CHANGES_LABEL);
   if (existing && request.card && review.title !== title) updateArgs.push("--title", title);
+  // Once bd update has run, the review may point at this run even if it exited non-zero, so it is never removed.
+  if (staged.remote) staged.committed = true;
   const updated = await deps.run("bd", updateArgs, bdCwd);
   if (updated.code !== 0) return partial("bd update", firstLine(updated));
+  if (staged.remote) {
+    if (existing) {
+      for (const run of previousRuns(review, project.key, request.itemId, staged.run)) await removeRun(deps, staged, run, "earlier");
+    }
+  }
 
   if (existing && finishedBefore(review)) {
     const commented = await deps.run("bd", ["comments", "add", id, `Review updated: ${request.headline}`], bdCwd);
@@ -1180,12 +1472,13 @@ async function fileAll(deps, requests, plan, chosen, stagedAll) {
     );
   }
 
-  const images = (n) => `${n} image${n === 1 ? "" : "s"}`;
+  const plural = (n, noun) => `${n} ${noun}${n === 1 ? "" : "s"}`;
+  const media = ({ images, videos }) => (videos === 0 ? plural(images, "image") : `${plural(images, "image")}, ${plural(videos, "video")}`);
   if (single) {
-    deps.out(`Review ${first.id} ${first.reused ? "updated" : "filed"} for ${itemId} in ${project.key} (${images(first.stored.length)}).`);
+    deps.out(`Review ${first.id} ${first.reused ? "updated" : "filed"} for ${itemId} in ${project.key} (${media(first.request.counts)}).`);
   } else {
     for (const f of filed) {
-      deps.out(`Review ${f.id} ${f.reused ? "updated" : "filed"} for ${itemId} in ${project.key} (key ${f.request.key}, ${images(f.stored.length)}): ${f.request.headline}`);
+      deps.out(`Review ${f.id} ${f.reused ? "updated" : "filed"} for ${itemId} in ${project.key} (key ${f.request.key}, ${media(f.request.counts)}): ${f.request.headline}`);
     }
   }
   // Open reviews this call did not touch, so a renamed card file's second review is visible (design.md, risks).

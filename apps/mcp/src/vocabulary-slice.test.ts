@@ -62,7 +62,7 @@ afterAll(async () => {
 });
 
 async function start(readOnly = false): Promise<RunningHttpServer> {
-  const running = await startHttpServer({ db, pool, readOnly, target: "test", port: 0, host: "127.0.0.1", vocabularyScope: scope });
+  const running = await startHttpServer({ db, pool, readOnly, target: "test", port: 0, host: "127.0.0.1", allowedHosts: [], vocabularyScope: scope });
   servers.push(running);
   return running;
 }

@@ -12,6 +12,11 @@
 // are stubbed; they have their own tests (EvidenceView.test.ts). The
 // MermaidBlock stub draws an open <dialog> with a button, standing in for
 // the enlarged diagram (a dialog the panel itself opened).
+//
+// Videos (video-review-attachments, tasks.md 3.4, 4.2): jsdom has no media
+// playback and no modal dialogs, so `play`/`pause` and `showModal`/`close`
+// are stubbed, and a player's time is set through `currentTime`, which jsdom
+// stores without playing anything.
 
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -25,6 +30,10 @@ import type { PanelDecisions, ReviewItemPanelProps } from "./ReviewItemPanel.js"
 const trpcMock = vi.hoisted(() => ({
   boardItem: { query: vi.fn() },
   reviewDecision: { mutate: vi.fn() },
+  relayAction: { query: vi.fn() },
+  relayActionsFor: { query: vi.fn() },
+  // The hangar sessions section (HangarSessions.tsx) has its own tests; here no item has any.
+  hangarSessions: { query: vi.fn(async () => ({ sessions: [], truncated: false })) },
 }));
 vi.mock("../trpc.js", () => ({ trpc: trpcMock, HttpStatusError: class HttpStatusError extends Error {} }));
 vi.mock("./EvidenceView.js", async () => {
@@ -40,6 +49,16 @@ vi.mock("./MermaidBlock.js", async () => {
 });
 
 const { ReviewItemPanel } = await import("./ReviewItemPanel.js");
+
+const pauseSpy = vi.fn();
+HTMLMediaElement.prototype.play = vi.fn(async () => {});
+HTMLMediaElement.prototype.pause = pauseSpy;
+HTMLDialogElement.prototype.showModal = function (this: HTMLDialogElement) {
+  this.setAttribute("open", "");
+};
+HTMLDialogElement.prototype.close = function (this: HTMLDialogElement) {
+  this.removeAttribute("open");
+};
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -88,6 +107,9 @@ beforeEach(() => {
   root = createRoot(container);
   trpcMock.boardItem.query.mockReset();
   trpcMock.reviewDecision.mutate.mockReset();
+  trpcMock.relayAction.query.mockReset();
+  trpcMock.relayActionsFor.query.mockReset();
+  trpcMock.relayActionsFor.query.mockResolvedValue({ actions: [] });
   trpcMock.reviewDecision.mutate.mockResolvedValue({ ok: true, decision: "accept", item: "shlo-k54.4.1.1", written: ["comment", "close"], notified: { ok: true, pane: "w1:p1" } });
 });
 
@@ -502,5 +524,523 @@ describe("an item that is not a review", () => {
     await render(boardItem(null, body, { title: "Ship it", labels: [], isReview: false, review: null }));
     expect(sectionTitles()).toContain("Description");
     expect([...container.querySelectorAll("[data-stub=evidence]")].map((e) => e.textContent)).toEqual([body]);
+  });
+});
+
+describe("a card with video cuts", () => {
+  const RAW = "/review-images/PROJECT/BEAD";
+  const V = `?v=${encodeURIComponent("2026-11-05T12:00:00.000Z")}`;
+  const cuts = () => [...container.querySelectorAll<HTMLLIElement>("section[aria-label='Cuts · 2'] li")];
+  const videoIn = (el: Element) => el.querySelector("video")!;
+
+  test("shows each option's cut side by side in card order under its id and label, then the plain video", async () => {
+    await render(boardItem(fixtureReview("reel-cuts")));
+    expect(sectionTitles()).toEqual(["Question", "Options · 2", "On accept · 1 step", "Cuts · 2", "Videos · 1", "Thread · 0"]);
+    const [a, b] = cuts();
+    expect(cuts().map((li) => li.getAttribute("data-option-id"))).toEqual(["A", "B"]);
+    expect(a!.textContent).toContain("Option A: Cut 1: open on the stalls");
+    expect(a!.textContent).toContain("Recommended");
+    expect(b!.textContent).toContain("Option B: Cut 2: open on the baker");
+    expect(b!.textContent).not.toContain("Recommended");
+    expect(videoIn(a!).getAttribute("src")).toBe(`${RAW}/01-reel-a.mp4${V}`);
+    expect(videoIn(a!).getAttribute("poster")).toBe(`${RAW}/02-reel-a-poster.jpg${V}`);
+    expect(videoIn(b!).getAttribute("src")).toBe(`${RAW}/03-reel-b.mp4${V}`);
+    expect(videoIn(b!).hasAttribute("poster")).toBe(false);
+    const plain = container.querySelector("section[aria-label='Videos · 1']")!;
+    expect(plain.querySelectorAll("video")).toHaveLength(1);
+    expect(videoIn(plain).getAttribute("src")).toBe(`${RAW}/04-reel-raw.mp4${V}`);
+    expect(plain.textContent).toContain("The raw footage both cuts come from");
+  });
+
+  test("renders each player muted, with controls, inline, without autoplay, loading metadata only, and looping until Loop is turned off", async () => {
+    await render(boardItem(fixtureReview("reel-cuts")));
+    for (const video of container.querySelectorAll("video")) {
+      expect(video.muted).toBe(true);
+      expect(video.controls).toBe(true);
+      expect(video.autoplay).toBe(false);
+      expect(video.hasAttribute("playsinline")).toBe(true);
+      expect(video.getAttribute("preload")).toBe("metadata");
+      expect(video.loop).toBe(true);
+    }
+    const loop = container.querySelector<HTMLButtonElement>("button[aria-label='Loop option A: Cut 1']")!;
+    expect(loop.getAttribute("aria-pressed")).toBe("true");
+    await click(loop);
+    expect(loop.getAttribute("aria-pressed")).toBe("false");
+    expect(videoIn(cuts()[0]!).loop).toBe(false);
+    expect(videoIn(cuts()[1]!).loop).toBe(true);
+  });
+
+  test("shows a video it cannot serve as unavailable, with its path", async () => {
+    const raw = fixtureReview("reel-cuts") as { attachments: Array<Record<string, unknown>> };
+    raw.attachments[2] = { kind: "video", path: "/elsewhere/raw.mp4" };
+    await render(boardItem(raw));
+    const plain = container.querySelector("section[aria-label='Videos · 1']")!;
+    expect(plain.querySelector("video")).toBeNull();
+    expect(plain.textContent).toContain("Can't show: /elsewhere/raw.mp4");
+  });
+
+  test("Enlarge opens the video in a dialog at the inline time, closing brings the time back, and the panel holds its shortcuts meanwhile", async () => {
+    await render(boardItem(fixtureReview("reel-cuts")), { acceptLabel: "Accept", changesLabel: "Request changes", shortcuts: true });
+    const inline = videoIn(cuts()[0]!);
+    inline.currentTime = 5;
+    pauseSpy.mockClear();
+    const enlarge = container.querySelector<HTMLButtonElement>("button[aria-label='Enlarge video: option A: Cut 1']")!;
+    await click(enlarge);
+    expect(pauseSpy).toHaveBeenCalled();
+    const dialog = container.querySelector("dialog[open]")!;
+    expect(dialog.getAttribute("aria-label")).toBe("Video 1 of 1: 01-reel-a.mp4");
+    const big = dialog.querySelector("video")!;
+    expect(big.autoplay).toBe(true);
+    expect(big.muted).toBe(true);
+    expect(big.getAttribute("poster")).toBe(`${RAW}/02-reel-a-poster.jpg${V}`);
+    await act(async () => {
+      big.dispatchEvent(new Event("loadedmetadata"));
+    });
+    expect(big.currentTime).toBe(5);
+
+    // The overlay is reported: Cmd+Enter outside the dialog decides nothing while it is open.
+    const title = container.querySelector<HTMLElement>("[data-panel-title]")!;
+    await act(async () => {
+      title.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", metaKey: true, bubbles: true }));
+    });
+    expect(trpcMock.reviewDecision.mutate).not.toHaveBeenCalled();
+
+    big.currentTime = 9;
+    await click(dialog.querySelector<HTMLButtonElement>("button[aria-label=Close]")!);
+    expect(container.querySelector("dialog video")).toBeNull();
+    expect(inline.currentTime).toBe(9);
+    expect(document.activeElement).toBe(enlarge);
+    await act(async () => {
+      title.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", metaKey: true, bubbles: true }));
+    });
+    expect(trpcMock.reviewDecision.mutate.mock.calls[0]![0]).toMatchObject({ decision: "accept", option: "A" });
+  });
+
+  test("the enlarged video starts muted and looping as the inline player was, and hands both back on close", async () => {
+    await render(boardItem(fixtureReview("reel-cuts")));
+    const inline = videoIn(cuts()[1]!);
+    inline.muted = false;
+    await click(container.querySelector<HTMLButtonElement>("button[aria-label='Loop option B: Cut 2']")!);
+    expect(inline.loop).toBe(false);
+    await click(container.querySelector<HTMLButtonElement>("button[aria-label='Enlarge video: option B: Cut 2']")!);
+    const big = container.querySelector<HTMLVideoElement>("dialog video")!;
+    expect(big.muted).toBe(false);
+    expect(big.loop).toBe(false);
+    big.muted = true;
+    big.loop = true;
+    await click(container.querySelector<HTMLButtonElement>("dialog button[aria-label=Close]")!);
+    expect(inline.muted).toBe(true);
+    expect(inline.loop).toBe(true);
+    expect(container.querySelector<HTMLButtonElement>("button[aria-label='Loop option B: Cut 2']")!.getAttribute("aria-pressed")).toBe("true");
+  });
+
+  test("arrow keys on the enlarged video are the video's, not the lightbox's", async () => {
+    await render(boardItem(fixtureReview("reel-cuts")));
+    await click(container.querySelector<HTMLButtonElement>("button[aria-label='Enlarge video: option B: Cut 2']")!);
+    const big = container.querySelector<HTMLVideoElement>("dialog video")!;
+    const key = new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true, cancelable: true });
+    await act(async () => {
+      big.dispatchEvent(key);
+    });
+    expect(key.defaultPrevented).toBe(false);
+    expect(container.querySelector("dialog video")).toBe(big);
+  });
+});
+
+describe("timestamped notes", () => {
+  const noteButtons = () => buttons().filter((b) => b.textContent?.startsWith("Note "));
+
+  test("Note appends the player's time, behind its option for a cut, on a new line, and focuses the message at its end", async () => {
+    await render(boardItem(fixtureReview("reel-cuts")));
+    const [a, , raw] = [...container.querySelectorAll("video")];
+    a!.currentTime = 7.4;
+    await act(async () => {
+      a!.dispatchEvent(new Event("timeupdate"));
+    });
+    const noteA = container.querySelector<HTMLButtonElement>("button[aria-label^='Note 0:07 of option A']")!;
+    expect(noteA.textContent).toBe("Note 0:07");
+    await click(noteA);
+    const box = container.querySelector("textarea")!;
+    expect(box.value).toBe("A 0:07 ");
+    expect(document.activeElement).toBe(box);
+    expect(box.selectionStart).toBe(box.value.length);
+    typeMessage("A 0:07 text too small");
+    raw!.currentTime = 3;
+    await click(noteButtons()[2]!);
+    expect(box.value).toBe("A 0:07 text too small\n0:03 ");
+    expect(box.selectionEnd).toBe(box.value.length);
+
+    trpcMock.reviewDecision.mutate.mockResolvedValue({ ok: true, decision: "changes", item: "shlo-k54.4.1.1", written: ["comment", "add-changes-label"], notified: { ok: true } });
+    await click(button("Request changes"));
+    expect(trpcMock.reviewDecision.mutate.mock.calls[0]![0]).toMatchObject({ decision: "changes", message: "A 0:07 text too small\n0:03 " });
+  });
+
+  test("shows the whole second the player is at, minutes too, and notes it rounded down", async () => {
+    await render(boardItem(fixtureReview("reel-cuts")));
+    const b = container.querySelectorAll("video")[1]!;
+    const noteB = () => noteButtons()[1]!;
+    b.currentTime = 61.2;
+    await act(async () => {
+      b.dispatchEvent(new Event("timeupdate"));
+    });
+    expect(noteB().textContent).toBe("Note 1:01");
+    b.currentTime = 61.9;
+    await act(async () => {
+      b.dispatchEvent(new Event("timeupdate"));
+    });
+    expect(noteB().textContent).toBe("Note 1:01");
+    await click(noteB());
+    expect(container.querySelector("textarea")!.value).toBe("B 1:01 ");
+  });
+
+  test("offers no Note on a decided review", async () => {
+    await render(boardItem(fixtureReview("reel-cuts"), "", { status: "closed", closedReason: "Accepted" }));
+    expect(container.querySelectorAll("video")).toHaveLength(3);
+    expect(noteButtons()).toEqual([]);
+    expect(container.querySelector("textarea")).toBeNull();
+  });
+});
+
+// laptop-relay tasks.md 1.7: on a server without bd the decision comes back
+// queued, and the card follows the relay action until it reports.
+describe("a decision queued for the laptop relay", () => {
+  const QUEUED = { queued: true, actionId: 41, decision: "accept", item: "shlo-k54.4.1.1" };
+  const relay = (state: string, over: Record<string, unknown> = {}) => ({ id: 41, kind: "review_decision", state, result: null, error: null, createdAt: "2026-11-14T10:00:00.000Z", finishedAt: null, ...over });
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    trpcMock.reviewDecision.mutate.mockResolvedValue(QUEUED);
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  async function tick(ms: number) {
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(ms);
+    });
+  }
+
+  const status = () => container.querySelector<HTMLElement>("[role=status][data-outcome-tone]");
+  const decisionButtons = () => buttons().filter((b) => /^(Accept|Request|B|C)/.test(b.textContent ?? ""));
+
+  test("shows the pending tone, holds the form with the message kept, and tells nobody it was written", async () => {
+    trpcMock.relayAction.query.mockResolvedValue(relay("queued"));
+    const onWritten = vi.fn();
+    const onDecided = vi.fn();
+    await render(boardItem(fixtureReview("shlo-k54.4.1.1")), { acceptLabel: "Accept", changesLabel: "Request changes", onWritten }, { onDecided });
+    typeMessage("go");
+    await click(button("Accept Track"));
+
+    expect(trpcMock.relayAction.query).toHaveBeenCalledWith({ id: 41 });
+    expect(status()?.getAttribute("data-outcome-tone")).toBe("pending");
+    expect(status()?.textContent).toBe("Pending: waiting for the laptop relay");
+    expect(container.querySelector("[role=alert]")).toBeNull();
+    expect(decisionButtons().length).toBeGreaterThan(0);
+    expect(decisionButtons().every((b) => b.disabled)).toBe(true);
+    expect(container.querySelector("textarea")!.value).toBe("go");
+    expect(container.querySelector("textarea")!.disabled).toBe(true);
+
+    // A press while pending sends nothing.
+    await click(button("Request changes"));
+    expect(trpcMock.reviewDecision.mutate).toHaveBeenCalledTimes(1);
+    await tick(2_000);
+    expect(onWritten).not.toHaveBeenCalled();
+    expect(onDecided).not.toHaveBeenCalled();
+  });
+
+  test("on done reads the relay's writer answer as a direct decision, re-reads, and tells the host", async () => {
+    trpcMock.relayAction.query
+      .mockResolvedValueOnce(relay("queued"))
+      .mockResolvedValueOnce(relay("claimed"))
+      .mockResolvedValue(relay("done", { result: { ok: true, written: ["comment", "remove-changes-label", "close"], notified: { ok: true, pane: "w1:p1" } } }));
+    const onWritten = vi.fn();
+    const onDecided = vi.fn();
+    await render(boardItem(fixtureReview("shlo-k54.4.1.1")), { acceptLabel: "Accept", changesLabel: "Request changes", onWritten }, { onDecided });
+    await click(button("Accept Track"));
+    expect(status()?.textContent).toBe("Pending: waiting for the laptop relay");
+
+    await tick(2_000);
+    expect(status()?.textContent).toBe("Pending: the laptop relay is writing it");
+    await tick(2_000);
+    expect(status()?.getAttribute("data-outcome-tone")).toBe("ok");
+    expect(status()?.textContent).toContain("Accepted A and closed — card moved to Closed.");
+    expect(status()?.textContent).toContain("Agent notified (pane w1:p1)");
+    expect(onDecided).toHaveBeenCalledTimes(1);
+    expect(onWritten).toHaveBeenCalledTimes(1);
+    expect(onWritten.mock.calls[0]![1].option).toEqual({ id: "A", recommended: true });
+    expect(trpcMock.boardItem.query).toHaveBeenCalledTimes(2);
+
+    await tick(10_000);
+    expect(trpcMock.relayAction.query).toHaveBeenCalledTimes(3);
+  });
+
+  test("on a note that it was already applied, says so and re-reads", async () => {
+    trpcMock.relayAction.query.mockResolvedValue(relay("done", { result: { note: "already applied" } }));
+    await render(boardItem(fixtureReview("shlo-k54.4.1.1")));
+    await click(button("Accept Track"));
+    expect(status()?.textContent).toBe("The laptop relay reported it already applied.");
+    expect(trpcMock.boardItem.query).toHaveBeenCalledTimes(2);
+  });
+
+  test("on failure shows the relay's error and gives the form back with the message", async () => {
+    trpcMock.relayAction.query.mockResolvedValueOnce(relay("queued")).mockResolvedValue(relay("failed", { error: "bd: issue not found" }));
+    await render(boardItem(fixtureReview("shlo-k54.4.1.1")));
+    typeMessage("keep me");
+    await click(button("Accept Track"));
+    await tick(2_000);
+    expect(container.querySelector("[role=alert]")!.textContent).toContain("The laptop relay could not write the decision: bd: issue not found.");
+    expect(container.querySelector("textarea")!.value).toBe("keep me");
+    expect(button("Accept Track").disabled).toBe(false);
+  });
+});
+
+// laptop-relay review fixes (bd-d38.11): the pending state is the server's,
+// read whenever the panel shows an item, and a poll that says nothing new
+// moves neither focus nor the outcome line.
+describe("relay state across polls, reloads, and item swaps", () => {
+  const ITEM_ID = "00000000-0000-0000-0000-000000000001";
+  const relay = (state: string, over: Record<string, unknown> = {}) => ({ id: 41, kind: "review_decision", state, result: null, error: null, createdAt: "2026-11-14T10:00:00.000Z", finishedAt: null, ...over });
+  const forOrigin = (state: string, over: Record<string, unknown> = {}) => ({ ...relay(state, over), originNodeId: ITEM_ID, decision: "accept", option: "A" });
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  async function tick(ms: number) {
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(ms);
+    });
+  }
+
+  const status = () => container.querySelector<HTMLElement>("[role=status][data-outcome-tone]");
+  const decisionButtons = () => buttons().filter((b) => /^(Accept|Request|B|C)/.test(b.textContent ?? ""));
+
+  test("repeated pending polls leave focus where the person put it and never re-render the status line", async () => {
+    trpcMock.reviewDecision.mutate.mockResolvedValue({ queued: true, actionId: 41, decision: "accept", item: "shlo-k54.4.1.1" });
+    // A new object every poll, saying the same thing; then claimed (still pending).
+    trpcMock.relayAction.query.mockImplementation(async () => relay("queued"));
+    await render(boardItem(fixtureReview("shlo-k54.4.1.1")));
+    await click(button("Accept Track"));
+    await tick(0);
+    expect(status()?.textContent).toBe("Pending: waiting for the laptop relay");
+
+    const title = container.querySelector<HTMLElement>("[data-panel-title]")!;
+    act(() => title.focus());
+    let mutations = 0;
+    const observer = new MutationObserver((records) => {
+      mutations += records.length;
+    });
+    observer.observe(status()!, { subtree: true, childList: true, characterData: true, attributes: true });
+    await tick(2_000);
+    await tick(2_000);
+    await tick(2_000);
+    observer.disconnect();
+    expect(trpcMock.relayAction.query.mock.calls.length).toBeGreaterThanOrEqual(4);
+    expect(mutations).toBe(0);
+    expect(document.activeElement).toBe(title);
+
+    // Claimed is still pending: the line says so, and focus stays put.
+    trpcMock.relayAction.query.mockImplementation(async () => relay("claimed"));
+    await tick(2_000);
+    expect(status()?.textContent).toBe("Pending: the laptop relay is writing it");
+    expect(document.activeElement).toBe(title);
+
+    // The relay's answer is a transition: focus goes to it.
+    trpcMock.relayAction.query.mockImplementation(async () => relay("failed", { error: "bd: issue not found" }));
+    await tick(2_000);
+    const alert = container.querySelector<HTMLElement>("[role=alert]")!;
+    expect(alert.textContent).toContain("bd: issue not found");
+    expect(alert.parentElement!.contains(document.activeElement)).toBe(true);
+  });
+
+  test("a card reopened on a decision still waiting shows it pending with the decisions held, keeps focus on the title, and follows it to done", async () => {
+    trpcMock.relayActionsFor.query.mockResolvedValue({ actions: [forOrigin("queued")] });
+    trpcMock.relayAction.query.mockResolvedValueOnce(relay("queued")).mockResolvedValue(relay("done", { result: { ok: true, written: ["comment", "close"], notified: { ok: true, pane: "w1:p1" } } }));
+    const onWritten = vi.fn();
+    const onDecided = vi.fn();
+    await render(boardItem(fixtureReview("shlo-k54.4.1.1")), { acceptLabel: "Accept", changesLabel: "Request changes", onWritten }, { onDecided });
+    await tick(0);
+
+    expect(trpcMock.relayActionsFor.query).toHaveBeenCalledWith({ originNodeIds: [ITEM_ID] });
+    expect(status()?.getAttribute("data-outcome-tone")).toBe("pending");
+    expect(status()?.textContent).toBe("Pending: waiting for the laptop relay");
+    expect(decisionButtons().length).toBeGreaterThan(0);
+    expect(decisionButtons().every((b) => b.disabled)).toBe(true);
+    expect(document.activeElement?.hasAttribute("data-panel-title")).toBe(true);
+    expect(trpcMock.relayAction.query).toHaveBeenCalledWith({ id: 41 });
+    await click(button("Request changes"));
+    expect(trpcMock.reviewDecision.mutate).not.toHaveBeenCalled();
+
+    await tick(2_000);
+    expect(status()?.getAttribute("data-outcome-tone")).toBe("ok");
+    expect(status()?.textContent).toContain("Accepted A");
+    expect(onDecided).toHaveBeenCalledTimes(1);
+    expect(onWritten).toHaveBeenCalledTimes(1);
+    expect(onWritten.mock.calls[0]![1].option).toEqual({ id: "A", recommended: true });
+  });
+
+  test("a failure that happened while the card was closed is shown on reopen, with the decisions back", async () => {
+    trpcMock.relayActionsFor.query.mockResolvedValue({ actions: [forOrigin("failed", { error: "bd: issue not found", finishedAt: "2026-11-14T10:01:00.000Z" })] });
+    const onDecided = vi.fn();
+    await render(boardItem(fixtureReview("shlo-k54.4.1.1")), undefined, { onDecided });
+    await tick(0);
+    expect(container.querySelector("[role=alert]")!.textContent).toContain("The laptop relay could not write the decision: bd: issue not found.");
+    expect(button("Accept Track").disabled).toBe(false);
+    expect(trpcMock.relayAction.query).not.toHaveBeenCalled();
+    expect(onDecided).not.toHaveBeenCalled();
+  });
+
+  test("shows nothing on reopen for a decision the relay wrote, or a failure on a review since closed", async () => {
+    trpcMock.relayActionsFor.query.mockResolvedValue({ actions: [forOrigin("done", { result: { note: "already applied" }, finishedAt: "2026-11-14T10:01:00.000Z" })] });
+    await render(boardItem(fixtureReview("shlo-k54.4.1.1")));
+    await tick(0);
+    expect(status()?.textContent ?? "").toBe("");
+    expect(container.querySelector("[role=alert]")).toBeNull();
+
+    act(() => root.unmount());
+    root = createRoot(container);
+    trpcMock.relayActionsFor.query.mockResolvedValue({ actions: [forOrigin("failed", { error: "bd: boom", finishedAt: "2026-11-14T10:01:00.000Z" })] });
+    await render(boardItem(fixtureReview("shlo-k54.4.1.1"), "", { status: "closed", closedReason: "Accepted" }));
+    await tick(0);
+    expect(container.querySelector("[role=alert]")).toBeNull();
+  });
+
+  test("a different item without a remount drops the last one's held form and pending state, and reads its own", async () => {
+    trpcMock.relayActionsFor.query.mockResolvedValueOnce({ actions: [forOrigin("queued")] }).mockResolvedValue({ actions: [] });
+    trpcMock.relayAction.query.mockImplementation(async () => relay("queued"));
+    const props = { project: "shlo", boardLoaded: true, boardVersion: 0, onDraftChange: () => {}, onDecided: () => {}, onProjectConfirmed: () => {}, onEscape: () => {}, titleId: "t" };
+    trpcMock.boardItem.query.mockResolvedValue({ item: boardItem(fixtureReview("shlo-k54.4.1.1")) });
+    await act(async () => {
+      root.render(createElement(ReviewItemPanel, { ...props, item: "shlo-k54.4.1.1", initialDraft: "first draft" }));
+    });
+    await tick(0);
+    expect(status()?.textContent).toBe("Pending: waiting for the laptop relay");
+    expect(container.querySelector("textarea")!.disabled).toBe(true);
+
+    const other = "00000000-0000-0000-0000-000000000002";
+    trpcMock.boardItem.query.mockResolvedValue({ item: boardItem(fixtureReview("shlo-k54.4.1.1"), "", { id: other, externalId: "shlo-k54.4.1.2" }) });
+    await act(async () => {
+      root.render(createElement(ReviewItemPanel, { ...props, item: "shlo-k54.4.1.2", initialDraft: "second draft" }));
+    });
+    await tick(0);
+    expect(trpcMock.relayActionsFor.query).toHaveBeenLastCalledWith({ originNodeIds: [other] });
+    expect(status()?.textContent ?? "").toBe("");
+    expect(container.querySelector("textarea")!.disabled).toBe(false);
+    expect(container.querySelector("textarea")!.value).toBe("second draft");
+    expect(button("Accept Track").disabled).toBe(false);
+    const polls = trpcMock.relayAction.query.mock.calls.length;
+    await tick(6_000);
+    expect(trpcMock.relayAction.query.mock.calls.length).toBe(polls);
+  });
+});
+
+describe("decision images (review-decision-images)", () => {
+  const legacy = () => boardItem({ images: [], pane: null, summary: "Board header" }, "Board header");
+  let fetchMock: ReturnType<typeof vi.fn>;
+
+  beforeEach(() => {
+    fetchMock = vi.fn(async () => ({ ok: true, status: 204 }));
+    vi.stubGlobal("fetch", fetchMock);
+  });
+  afterEach(() => vi.unstubAllGlobals());
+
+  const png = (name: string) => new File([new Uint8Array([1, 2, 3])], name, { type: "image/png" });
+
+  /** Pastes or drops `files` on the message box, then lets the thumbnails' FileReader reads land. */
+  async function transfer(kind: "paste" | "drop", files: File[]) {
+    const box = container.querySelector("textarea")!;
+    const event = new Event(kind, { bubbles: true, cancelable: true });
+    const data = { files, items: [], types: ["Files"] };
+    Object.defineProperty(event, kind === "paste" ? "clipboardData" : "dataTransfer", { value: data });
+    act(() => {
+      box.dispatchEvent(event);
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
+    return event;
+  }
+
+  const thumbs = () => [...container.querySelectorAll("img[alt^='Attached image']")].map((i) => i.getAttribute("alt"));
+
+  test("two pasted screenshots become thumbnails; the message is unchanged", async () => {
+    await render(legacy());
+    typeMessage("Smoke is too dark");
+    const event = await transfer("paste", [png("image.png"), png("Screen Shot 2.png")]);
+    expect(event.defaultPrevented).toBe(true);
+    expect(thumbs()).toEqual(["Attached image 1: image.png", "Attached image 2: Screen Shot 2.png"]);
+    expect(container.querySelector<HTMLImageElement>("img[alt^='Attached image 1']")!.src).toMatch(/^data:image\/png;base64,/);
+    expect(container.querySelector("textarea")!.value).toBe("Smoke is too dark");
+  });
+
+  test("a text paste is left alone", async () => {
+    await render(legacy());
+    expect((await transfer("paste", [])).defaultPrevented).toBe(false);
+    expect(thumbs()).toEqual([]);
+  });
+
+  test("a dropped PDF is refused by name and the JPEG beside it is kept", async () => {
+    await render(legacy());
+    await transfer("drop", [new File(["%PDF"], "spec.pdf", { type: "application/pdf" }), new File([new Uint8Array([1])], "shot.jpg", { type: "image/jpeg" })]);
+    expect(thumbs()).toEqual(["Attached image 1: shot.jpg"]);
+    expect(container.textContent).toContain("spec.pdf is not an image a decision can carry");
+  });
+
+  test("a seventh image is refused and the six stay; remove takes one off", async () => {
+    await render(legacy());
+    await transfer("paste", Array.from({ length: 6 }, (_, i) => png(`s${i}.png`)));
+    await transfer("paste", [png("seventh.png")]);
+    expect(thumbs()).toHaveLength(6);
+    expect(container.textContent).toContain("seventh.png was not added: a decision carries at most 6 images.");
+    await click(container.querySelector<HTMLButtonElement>("button[aria-label='Remove image 2']")!);
+    expect(thumbs()).toEqual(["Attached image 1: s0.png", "Attached image 2: s2.png", "Attached image 3: s3.png", "Attached image 4: s4.png", "Attached image 5: s5.png"]);
+  });
+
+  test("on send, uploads each image into one run, then sends the paths", async () => {
+    trpcMock.reviewDecision.mutate.mockResolvedValue({ ok: true, decision: "changes", item: "shlo-k54.4.1.1", written: ["comment", "add-changes-label"], notified: { ok: true, pane: "w1:p1" } });
+    await render(legacy());
+    typeMessage("Smoke is too dark");
+    await transfer("paste", [png("image.png"), png("b.png")]);
+    await click(button("Request changes"));
+    const puts = fetchMock.mock.calls.map(([url, init]) => [(init as RequestInit).method ?? "", url as string] as const);
+    expect(puts).toHaveLength(2);
+    expect(puts[0]![1]).toMatch(/^\/review-uploads\/shlo\/shlo-k54\.4\.1\.1\/d-\d{14}-[a-z0-9]{4}\/01-image\.png$/);
+    expect(puts[1]![1]).toMatch(/\/02-b\.png$/);
+    const run = puts[0]![1].split("/")[4]!;
+    expect(trpcMock.reviewDecision.mutate.mock.calls[0]![0]).toEqual({
+      project: "shlo",
+      item: "shlo-k54.4.1.1",
+      decision: "changes",
+      message: "Smoke is too dark",
+      images: [`shlo/shlo-k54.4.1.1/${run}/01-image.png`, `shlo/shlo-k54.4.1.1/${run}/02-b.png`],
+    });
+    expect(thumbs()).toEqual([]);
+  });
+
+  test("a 507 on the second image deletes the run, sends nothing, and keeps the message and thumbnails", async () => {
+    fetchMock.mockImplementation(async (url: string, init: RequestInit) => (init.method === "PUT" && url.endsWith("/02-b.png") ? { ok: false, status: 507 } : { ok: true, status: 204 }));
+    await render(legacy());
+    typeMessage("Smoke is too dark");
+    await transfer("paste", [png("a.png"), png("b.png"), png("c.png")]);
+    await click(button("Request changes"));
+    const calls = fetchMock.mock.calls.map(([url, init]) => `${(init as RequestInit).method} ${(url as string).split("/").slice(4).join("/")}`);
+    expect(calls).toEqual([expect.stringMatching(/^PUT d-.*\/01-a\.png$/), expect.stringMatching(/^PUT d-.*\/02-b\.png$/), expect.stringMatching(/^DELETE d-[^/]*$/)]);
+    expect(trpcMock.reviewDecision.mutate).not.toHaveBeenCalled();
+    expect(container.textContent).toContain("The second image could not be uploaded because the server is out of space; nothing was sent.");
+    expect(container.querySelector("textarea")!.value).toBe("Smoke is too dark");
+    expect(thumbs()).toHaveLength(3);
+  });
+
+  test("a decision without images uploads nothing", async () => {
+    await render(legacy());
+    await click(button("Accept"));
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(trpcMock.reviewDecision.mutate.mock.calls[0]![0]).toEqual({ project: "shlo", item: "shlo-k54.4.1.1", decision: "accept", message: "" });
   });
 });

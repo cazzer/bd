@@ -18,9 +18,16 @@
 // the message box is blank and Send to agent (`changes`) once it holds a
 // note, and Ctrl/Cmd+Enter follows it. Option actions are unchanged and
 // carry the note. Hosts that leave it off (the board) keep both buttons.
+//
+// `images` (review-decision-images): a host that passes it lets the message
+// box take screenshots — pasted (the clipboard's files; a text paste is left
+// alone) or dropped on the box — shown as thumbnails under it, each with a
+// Remove button, and a line per file it refused. The host owns the list and
+// its checks (lib/decisionImages.ts); the footer only renders and forwards.
 
 import { useEffect, useId, useRef, useState, type KeyboardEvent, type ReactNode, type RefObject } from "react";
 import { createPortal } from "react-dom";
+import { filesOf, MAX_DECISION_IMAGES, type AttachedImage } from "../lib/decisionImages.js";
 import { cardActions, evidenceMarkdown, foldLabel, type CardActions, type CardLike, type CardOption } from "../lib/reviewCard.js";
 import { decisionBlocked, type DecisionOutcome, type ReviewDecisionKind } from "../lib/reviewDrawer.js";
 import { CardEvidence, CardOnAccept, CardOptions, CardQuestion, InlineText } from "./ReviewCardBody.js";
@@ -148,7 +155,9 @@ export function DecisionFooter({
   optionDescId,
   outcome,
   refusal,
+  waiting = false,
   decide,
+  images,
 }: {
   open: boolean;
   /** Who the decision will be pushed to (describeRecipient). */
@@ -173,24 +182,40 @@ export function DecisionFooter({
   optionDescId: (id: string) => string;
   outcome: CardOutcome | null;
   refusal: Refusal | null;
+  /** A decision is queued for the laptop relay and not yet reported: the form is held, the outcome line says so. */
+  waiting?: boolean;
   decide: (decision: ReviewDecisionKind, option?: CardOption) => void;
+  /** Screenshots on the decision (module header); absent where a host takes none. */
+  images?: DecisionImagesControl;
 }) {
   const messageId = useId();
+  const imagesId = useId();
+  const [dragging, setDragging] = useState(false);
   const labelId = useId();
   const hintId = useId();
   const recipientId = useId();
   const reportRef = useRef<HTMLDivElement>(null);
-  const busy = pending !== null;
+  const writing = pending !== null;
+  const busy = writing || waiting;
   const compact = labels.acceptShort !== undefined && labels.changesShort !== undefined;
 
   // Focus follows the outcome, so a keyboard or screen-reader user lands on
   // what happened — and sits on that line while the write is in flight, so
-  // the pressed button disabling never drops focus out of the panel.
+  // the pressed button disabling never drops focus out of the panel. Only
+  // on a transition: a write starting, the form coming back (busy ending),
+  // an outcome settling (from none or pending to a final tone), or a new
+  // refusal. A host re-sending the same pending outcome (a relay poll), or a
+  // card reopened on a decision already waiting, moves nothing.
+  const seen = useRef({ writing, busy, tone: outcome?.tone ?? null, refusal });
   useEffect(() => {
-    if (busy || outcome !== null || refusal !== null) reportRef.current?.focus();
-  }, [busy, outcome, refusal]);
+    const was = seen.current;
+    const tone = outcome?.tone ?? null;
+    seen.current = { writing, busy, tone, refusal };
+    const settled = tone !== null && tone !== "pending" && (was.tone === null || was.tone === "pending");
+    if ((writing && !was.writing) || (!busy && was.busy) || settled || (refusal !== null && refusal !== was.refusal)) reportRef.current?.focus();
+  }, [writing, busy, outcome, refusal]);
 
-  const failure: Refusal | null = refusal ?? (outcome !== null && outcome.tone !== "ok" ? { text: outcome.text, detail: null } : null);
+  const failure: Refusal | null = refusal ?? (outcome !== null && outcome.tone !== "ok" && outcome.tone !== "pending" ? { text: outcome.text, detail: null } : null);
   // One row until it is focused or holds a draft, at every width, so the footer leaves the card its height.
   const textareaHeight = message !== "" ? "h-[4.5rem]" : "h-10 focus:h-[4.5rem]";
   const hintElsewhere = labels.hintTarget !== undefined;
@@ -232,10 +257,43 @@ export function DecisionFooter({
             value={message}
             onChange={(e) => setMessage(e.target.value)}
             disabled={busy}
-            aria-describedby={describedBy}
+            aria-describedby={[describedBy, images !== undefined && images.attached.length > 0 ? imagesId : null].filter(Boolean).join(" ") || undefined}
             title={hintElsewhere ? recipient : undefined}
-            className={`block w-full resize-none rounded-lg border border-hairline bg-ground/60 px-3 py-2 text-base text-fg focus:outline-none focus:ring-2 focus:ring-accent disabled:opacity-60 sm:text-sm ${textareaHeight}`}
+            onPaste={
+              images === undefined
+                ? undefined
+                : (e) => {
+                    const files = filesOf(e.clipboardData);
+                    if (files.length === 0) return;
+                    e.preventDefault();
+                    images.add(files);
+                  }
+            }
+            onDragOver={
+              images === undefined || busy
+                ? undefined
+                : (e) => {
+                    if (![...e.dataTransfer.types].includes("Files")) return;
+                    e.preventDefault();
+                    e.dataTransfer.dropEffect = "copy";
+                    setDragging(true);
+                  }
+            }
+            onDragLeave={images === undefined ? undefined : () => setDragging(false)}
+            onDrop={
+              images === undefined || busy
+                ? undefined
+                : (e) => {
+                    setDragging(false);
+                    const files = filesOf(e.dataTransfer);
+                    if (files.length === 0) return;
+                    e.preventDefault();
+                    images.add(files);
+                  }
+            }
+            className={`block w-full resize-none rounded-lg border bg-ground/60 px-3 py-2 text-base text-fg focus:outline-none focus:ring-2 focus:ring-accent disabled:opacity-60 sm:text-sm ${dragging ? "border-accent ring-2 ring-accent" : "border-hairline"} ${textareaHeight}`}
           />
+          {images !== undefined && <DecisionImages id={imagesId} control={images} busy={busy} />}
           {needsMessage && (
             <p id={hintId} role="alert" className="text-xs text-amber-200">
               Add a message to request changes.
@@ -319,7 +377,7 @@ export function DecisionFooter({
               )}
             </>
           )}
-          {labels.extra?.({ busy })}
+          {labels.extra?.({ busy: writing })}
         </div>
       )}
       {open && !hintElsewhere && (
@@ -345,8 +403,8 @@ export function DecisionFooter({
             {refusal === null && outcome?.notified && <span className="mt-1 block text-fg-muted">{outcome.notified}</span>}
           </div>
         ) : (
-          <p role="status" className="text-xs text-emerald-300">
-            {busy && <span className="text-fg-muted">Writing the decision…</span>}
+          <p role="status" data-outcome-tone={outcome?.tone} className={`text-xs ${outcome?.tone === "pending" ? "text-amber-200" : "text-emerald-300"}`}>
+            {writing && <span className="text-fg-muted">Writing the decision…</span>}
             {outcome && (
               <>
                 {outcome.text}
@@ -531,6 +589,54 @@ function ChooseAnother({
                 }}
               />
             </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+}
+
+/** What a host hands the footer to take screenshots (module header). */
+export interface DecisionImagesControl {
+  attached: readonly AttachedImage[];
+  /** Files pasted or dropped, in order; the host admits or refuses each. */
+  add: (files: File[]) => void;
+  remove: (key: string) => void;
+  /** A line per file the host refused, until the next paste or drop. */
+  notes: readonly string[];
+}
+
+function DecisionImages({ id, control, busy }: { id: string; control: DecisionImagesControl; busy: boolean }) {
+  const { attached, notes, remove } = control;
+  if (attached.length === 0 && notes.length === 0) return null;
+  return (
+    <div className="space-y-1.5">
+      {attached.length > 0 && (
+        <ul id={id} aria-label={`${attached.length} of ${MAX_DECISION_IMAGES} images attached`} className="flex flex-wrap gap-2">
+          {attached.map((image, i) => (
+            <li key={image.key} className="relative">
+              {image.url === "" ? (
+                <div role="img" aria-label={`Attached image ${i + 1}: ${image.file.name || "pasted image"}`} className="h-16 w-16 animate-pulse rounded-md border border-hairline bg-fg/5" />
+              ) : (
+                <img src={image.url} alt={`Attached image ${i + 1}: ${image.file.name || "pasted image"}`} className="h-16 w-16 rounded-md border border-hairline object-cover" />
+              )}
+              <button
+                type="button"
+                onClick={() => remove(image.key)}
+                disabled={busy}
+                aria-label={`Remove image ${i + 1}`}
+                className="absolute -right-1.5 -top-1.5 flex h-6 w-6 items-center justify-center rounded-full border border-hairline bg-surface-strong text-xs text-fg hover:bg-fg/10 focus:outline-none focus:ring-2 focus:ring-accent disabled:opacity-50"
+              >
+                ×
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+      {notes.length > 0 && (
+        <ul role="status" className="space-y-0.5 text-xs text-amber-200">
+          {notes.map((note, i) => (
+            <li key={i}>{note}</li>
           ))}
         </ul>
       )}

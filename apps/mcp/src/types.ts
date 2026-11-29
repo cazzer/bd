@@ -11,15 +11,25 @@ export interface ToolContext {
   responseCharBudget: number;
   /**
    * The connected client's identity — `"<name> <version>"` from its
-   * initialize handshake — resolved at call time, not at construction:
-   * the handshake has not happened when createServer runs, so a value
-   * captured then would always be undefined. Recorded as the actor on
+   * initialize handshake, or `"<token client> via <name> <version>"` when
+   * an HTTP session was opened with a client token — resolved at call
+   * time, not at construction: the handshake has not happened when
+   * createServer runs, so a value captured then would always be undefined. Recorded as the actor on
    * every ingest run a write tool opens (attribution.ts). `undefined` if
-   * the SDK has none.
+   * the SDK has no client info and no token client is bound.
    */
   actor: () => string | undefined;
   /** Tests only: narrows brain_vocabulary's reads (server.ts CreateServerOptions). */
   vocabularyScope?: VocabularySliceOptions;
+  /**
+   * The hangar session the admitting token is bound to (a session token,
+   * hangar-queue decision 4), or null for a host-minted token or a tokenless
+   * loopback session. Taken from the admission result, never from a tool
+   * argument; server.ts refuses `SESSION_REFUSED_TOOLS` when it is set.
+   */
+  hangarSessionId: string | null;
+  /** Whether `bd` is on this host's PATH (server.ts `bdAvailable`): brain_register_project checks a path here only when it is. */
+  bdAvailable: boolean;
 }
 
 /**

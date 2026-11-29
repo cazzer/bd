@@ -44,6 +44,50 @@
 // cannot judge a reading — but an item whose `url` it does not cover is
 // written `undigested` instead of `pending` (carryForwardInboxDecisions).
 //
+// A remote worker's item (filed with a hangar session token) carries
+// `session`, the hangar session node's id, taken from the token by the
+// server and never from a request body: no writer but `requestInboxItem`'s
+// server-supplied argument sets it, and a re-write carries the stored one
+// forward. A person's decision, release, or hand-off on such an item is
+// appended to that session's messages (hangar.ts `appendHangarMessage`) in
+// the transaction that records it, instead of being typed into a herdr
+// pane (hangar-queue decisions 6 and 9). Only while the session is live: once
+// it has ended (stopped, failed, merged away, or gone), nobody reads its
+// messages. An accept or a send-back is then refused
+// (`InboxItemSessionEndedError`, nothing written): an item with neither a
+// pane nor a session falls to local routing (bin/inbox-watch, inbox-execute),
+// and a remote worker's proposal must not silently become a local execution
+// with the person's credentials. Dismiss, release, and hand-off still work;
+// they append nothing and clear `session`, so the item is local from then on
+// — the person's explicit choice (a released item's later accept is an
+// ordinary local accept).
+// A session-bound caller writes only its own session's items, through
+// `requestInboxItem` or brain_write (`assertSessionMayWriteInboxItems`).
+//
+// An outcome request (hangar-release change) asks the person to accept or
+// table an ended hangar session: `requestHangarOutcome` files it with a card
+// offering `accept` and `table`, bound by `hangar_outcome` = { session_id,
+// requested }. Like `session`, only that path sets the binding: every other
+// writer's is dropped and the stored one kept (carryForwardInboxDecisions),
+// so no agent can turn an ordinary item into one, or repoint one at another
+// session. A click on one deletes a session's disk, so its card is the
+// server's: the key prefix `hangar-outcome:` under `inbox` is reserved
+// (`ReservedInboxItemError` from brain_write and `requestInboxItem`, and for
+// any stored item carrying a binding), `requestHangarOutcome` always writes
+// the canonical card with the agent's note quoted below the server-written
+// facts, a stored binding pins the card through any re-write, and an accept
+// is refused unless the stored options are still the canonical pair
+// (`InboxCardChangedError`). No decision, release, hand-off, or completion
+// lands on a merged-away id: each refuses one whose id folds to another node
+// (`InboxCardChangedError`, with `mergedInto`), so a merge can never carry a
+// click on one card onto another — and brain_merge refuses outcome requests
+// outright (merge.ts). The person's accept with an option sets the
+// session's outcome in the decision's own transaction, attributed to them (hangar.ts
+// `unsafeSetHangarSessionOutcomeInTx`), and closes the item `done`: there is
+// nothing left for an executor. A refusal (the session cannot take an
+// outcome now) fails the decision and writes nothing. A dismiss leaves the
+// outcome unset.
+//
 // The app makes no model call: deciding is a pure Postgres write that
 // records the decision and flips the status. Carrying out an accepted action
 // is a Claude session's job (.claude/skills/inbox-execute), reading accepted
@@ -54,8 +98,11 @@ import { ABOUT_EDGE_TYPE } from "./work-context.js";
 import { WORK_ITEM_NODE_TYPE } from "./work-items.js";
 import type { Database } from "@breakdown/db";
 import {
+  ReservedInboxItemError,
   InboxCardChangedError,
   InboxDecisionConflictError,
+  InboxItemNotThisSessionError,
+  InboxItemSessionEndedError,
   InvalidInboxItemError,
   InvalidLookupIdError,
   InvalidLookupOptionError,
@@ -65,6 +112,7 @@ import {
   NotAnInboxItemError,
 } from "./errors.js";
 import { normalizeOccurredAt } from "./event-time.js";
+import { fitText } from "./fit-text.js";
 import { normalizeDecisionCard, REVIEW_OPTION_ID_PATTERN, type ReviewOption } from "./reviews.js";
 import { closeIngestRun, openIngestRun } from "./ingest-runs.js";
 import {
@@ -76,7 +124,17 @@ import {
   unsafePrepareNodes,
   unsafeWrapNodeWriteError,
 } from "./nodes.js";
-import { asPgError, formatPgInfo, sqlArray } from "./sql-helpers.js";
+import {
+  appendHangarMessage,
+  getSessionTakingOutcome,
+  HANGAR_OUTCOMES,
+  HANGAR_SESSION_NODE_TYPE,
+  HANGAR_SOURCE_SYSTEM,
+  unsafeSetHangarSessionOutcomeInTx,
+  type HangarOutcome,
+} from "./hangar.js";
+import type { IngestRunHandle } from "./ingest-runs.js";
+import { asPgError, formatPgInfo, sqlArray, type Tx } from "./sql-helpers.js";
 
 // --- Contract ---------------------------------------------------------------
 
@@ -130,6 +188,12 @@ export interface InboxFeedback {
   option?: string;
 }
 
+/** An outcome request's binding (module header): the session it is about, and the outcome the agent asked for. */
+export interface InboxHangarOutcome {
+  sessionId: string;
+  requested: HangarOutcome;
+}
+
 export interface InboxItemFields {
   status: InboxStatus;
   /** Where the signal came from: gmail, asana, slack, notion, gdocs, github, fathom, session, … */
@@ -152,6 +216,10 @@ export interface InboxItemFields {
   sessionTab: string | null;
   /** The herdr pane of the live session that owns the item (queued it, or was opened on it); such items are that session's to carry out. */
   pane: string | null;
+  /** The hangar session that filed the item (module header); its decisions go to that session's messages, not a pane. */
+  hangarSession: string | null;
+  /** Set on an outcome request: the person's accept sets that session's outcome (module header). */
+  hangarOutcome: InboxHangarOutcome | null;
   /** The decision card's question; null when the item carries none (it reads as its title). */
   question: string | null;
   options: ReviewOption[];
@@ -166,6 +234,76 @@ export interface InboxItemFields {
 }
 
 const CONTROL_CHAR = /[\u0000-\u0008\u000b-\u001f\u007f]/;
+
+/** The metadata key binding an outcome request to its session (module header). */
+export const HANGAR_OUTCOME_KEY = "hangar_outcome";
+
+/** The external-id prefix, under source system `inbox`, that only `requestHangarOutcome` writes (module header). */
+export const HANGAR_OUTCOME_KEY_PREFIX = "hangar-outcome:";
+
+/** An outcome request's question; part of the canonical card. */
+export const HANGAR_OUTCOME_QUESTION = "Accept or table this hangar session?";
+
+const DISK_DELETED = "Its disk is deleted: anything on it that was not pushed is lost.";
+
+/** An outcome request's options, in order, exactly as stored (module header); an accept is refused on any other set. */
+export const HANGAR_OUTCOME_OPTIONS: readonly ReviewOption[] = [
+  { id: "accept", label: "Accept", what: "The work is done or kept. Hangar releases the session: it removes the container and deletes the disk at its next check-in.", risk: DISK_DELETED },
+  { id: "table", label: "Table", what: "Set the work aside. Hangar releases the session: it removes the container and deletes the disk at its next check-in.", risk: DISK_DELETED },
+];
+
+/** How much of an agent-written repo an outcome request's title, content, and banner show. */
+export const MAX_SHOWN_HANGAR_REPO = 80;
+
+/**
+ * An agent-written repo as an outcome request shows it: capped at
+ * `MAX_SHOWN_HANGAR_REPO` (an ellipsis marks the cut) and JSON-quoted, so
+ * where it ends is unmistakable and nothing in it reads as the server's.
+ */
+export function quoteHangarRepo(repo: string): string {
+  return JSON.stringify(repo.length > MAX_SHOWN_HANGAR_REPO ? `${fitText(repo, MAX_SHOWN_HANGAR_REPO - 1)}…` : repo);
+}
+
+/** `text` as a markdown code span, fenced past any backtick run inside it, so it renders literally. */
+function markdownCodeSpan(text: string): string {
+  const longest = Math.max(0, ...(text.match(/`+/g) ?? []).map((run) => run.length));
+  const fence = "`".repeat(longest + 1);
+  const pad = text.startsWith("`") || text.endsWith("`") ? " " : "";
+  return `${fence}${pad}${text}${pad}${fence}`;
+}
+
+const OUTCOME_OF_OPTION: Readonly<Record<string, HangarOutcome>> = { accept: "accepted", table: "tabled" };
+
+/** Whether a key is reserved for outcome requests: source system `inbox`, external id under `HANGAR_OUTCOME_KEY_PREFIX`, matched as the upsert stores them (trimmed). */
+export function isHangarOutcomeKey(sourceSystem: string, externalId: string): boolean {
+  return sourceSystem.trim() === INBOX_SOURCE_SYSTEM && externalId.trim().startsWith(HANGAR_OUTCOME_KEY_PREFIX);
+}
+
+/**
+ * For a generic writer (brain_write, `requestInboxItem`): refuses, before
+ * anything is written, any item (whatever its node type) at a key reserved
+ * for outcome requests. Throws `ReservedInboxItemError` naming the first.
+ */
+export function assertNoHangarOutcomeKeys(items: readonly { sourceSystem: string; externalId: string; label?: string }[]): void {
+  for (const item of items) {
+    if (isHangarOutcomeKey(item.sourceSystem, item.externalId)) {
+      throw new ReservedInboxItemError(item.label ?? `(${item.sourceSystem.trim()}/${item.externalId.trim()})`, `keys starting "${HANGAR_OUTCOME_KEY_PREFIX}" are written only by brain_hangar_outcome_request`);
+    }
+  }
+}
+
+/** For a generic writer: refuses a stored item (normalized metadata) that carries an outcome request binding, whatever its key. */
+export function assertNotHangarOutcomeItem(label: string, stored: Record<string, unknown> | null | undefined): void {
+  if (stored != null && stored[HANGAR_OUTCOME_KEY] !== undefined) {
+    throw new ReservedInboxItemError(label, "it is an outcome request, written only by brain_hangar_outcome_request");
+  }
+}
+
+/** Whether stored options are exactly `HANGAR_OUTCOME_OPTIONS` (ids, labels, and text, in order). */
+function isCanonicalOutcomeCard(options: readonly ReviewOption[]): boolean {
+  const fields = (o: ReviewOption) => [o.id, o.label, o.what ?? null, o.risk ?? null];
+  return JSON.stringify(options.map(fields)) === JSON.stringify(HANGAR_OUTCOME_OPTIONS.map(fields));
+}
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -225,6 +363,20 @@ export function normalizeInboxItemMetadata(raw: Record<string, unknown> | undefi
     const value = shortText(metadata[key], key, itemLabel);
     if (value === null) delete metadata[key];
     else metadata[key] = value;
+  }
+  const session = metadata["session"];
+  if (session === undefined || session === null || session === "") delete metadata["session"];
+  else if (typeof session !== "string" || !UUID_RE.test(session)) throw new InvalidInboxItemError("session", session, "must be a hangar session id (a uuid)", itemLabel);
+  else metadata["session"] = session.toLowerCase();
+  const binding = metadata[HANGAR_OUTCOME_KEY];
+  if (binding === undefined || binding === null) delete metadata[HANGAR_OUTCOME_KEY];
+  else {
+    const sessionId = isPlainObject(binding) ? binding["session_id"] : undefined;
+    const requested = isPlainObject(binding) ? binding["requested"] : undefined;
+    if (typeof sessionId !== "string" || !UUID_RE.test(sessionId) || typeof requested !== "string" || !(HANGAR_OUTCOMES as readonly string[]).includes(requested)) {
+      throw new InvalidInboxItemError(HANGAR_OUTCOME_KEY, binding, `must be { session_id: a hangar session id, requested: one of ${HANGAR_OUTCOMES.join(", ")} }`, itemLabel);
+    }
+    metadata[HANGAR_OUTCOME_KEY] = { session_id: sessionId.toLowerCase(), requested };
   }
   for (const [key, max] of [["revision", MAX_INBOX_REVISION_LENGTH], ["close_reason", MAX_INBOX_CLOSE_REASON_LENGTH]] as const) {
     const value = shortText(metadata[key], key, itemLabel, { max });
@@ -347,6 +499,13 @@ export function inboxItemDigested(metadata: Record<string, unknown>): boolean {
   });
 }
 
+/** The outcome request binding off normalized metadata, or null. */
+function readHangarOutcome(metadata: Record<string, unknown>): InboxHangarOutcome | null {
+  const binding = metadata[HANGAR_OUTCOME_KEY];
+  if (!isPlainObject(binding)) return null;
+  return { sessionId: binding["session_id"] as string, requested: binding["requested"] as HangarOutcome };
+}
+
 /** The contract's fields read off already-normalized metadata. */
 export function readInboxItemFields(metadata: Record<string, unknown>): InboxItemFields {
   return {
@@ -361,6 +520,8 @@ export function readInboxItemFields(metadata: Record<string, unknown>): InboxIte
     feedback: metadata["feedback"] as InboxFeedback[],
     sessionTab: typeof metadata["session_tab"] === "string" ? metadata["session_tab"] : null,
     pane: typeof metadata["pane"] === "string" ? metadata["pane"] : null,
+    hangarSession: typeof metadata["session"] === "string" ? metadata["session"] : null,
+    hangarOutcome: readHangarOutcome(metadata),
     question: (metadata["question"] as string | undefined) ?? null,
     options: (metadata["options"] as ReviewOption[] | undefined) ?? [],
     recommend: (metadata["recommend"] as string | undefined) ?? null,
@@ -537,6 +698,11 @@ export interface DecideInboxItemInput {
   now?: Date;
 }
 
+/** Like human-writes.ts's options: the ingest run's actor, default "human". The web router passes the admitted token client, never browser input. */
+export interface InboxWriteOptions {
+  actor?: string;
+}
+
 export interface DecideInboxItemResult {
   id: string;
   ingestRunId: string;
@@ -546,6 +712,75 @@ export interface DecideInboxItemResult {
   /** The herdr pane (and server socket) of the live session that queued the item, when it recorded one. */
   pane: string | null;
   socket: string | null;
+  /** The hangar session the decision was sent to as a message (module header), or null for a local item. */
+  session: string | null;
+  /**
+   * The hangar session that filed the item, when it had ended by the time of
+   * a dismiss or release (module header): nothing was sent, and the item's
+   * `session` was cleared. Null otherwise (an accept or send-back on such an
+   * item is refused instead).
+   */
+  endedSession: string | null;
+  /** The session outcome an accept of an outcome request set (module header); null for any other decision or item. */
+  sessionOutcome: { sessionId: string; outcome: HangarOutcome; changed: boolean } | null;
+}
+
+/** The kind of a hangar message carrying a person's decision on a session's inbox item. */
+export const INBOX_DECISION_MESSAGE_KIND = "inbox_decision";
+
+/**
+ * What the session that queued the item is told: the decision, the note,
+ * and the one command that closes the loop. Typed into a local session's
+ * herdr pane, or carried as `text` in a remote session's message.
+ */
+export function inboxNotifyText(result: Pick<DecideInboxItemResult, "id" | "title" | "after">, message: string, option?: string): string {
+  const note = message.trim() === "" ? "" : ` Note: ${message.trim()}`;
+  switch (result.after) {
+    case "accepted":
+      return `[inbox] Accepted${option === undefined ? "" : ` option ${option}`}: "${result.title}".${note} Carry it out now, then run: inbox done ${result.id} "<what you did, with link>"`;
+    case "changes":
+      // inbox-follow-through, design.md decision 3: triage the note, don't just revise.
+      return `[inbox] Sent to agent on "${result.title}":${note} Triage it into one outcome. Close: the note says done, handled, not yours, or no action → run: inbox done ${result.id} "Closed on the note: <why>". Act: the note fully specifies it and what goes out is the reviewed draft with only the edits it names → do it, then run: inbox done ${result.id} "<what you did, with link>". Otherwise (new text under the person's name they haven't read, or you're unsure) → revise and re-queue with the same --key (inbox request), saying what changed in the first line.`;
+    case "done":
+      return `[inbox] Accepted${option === undefined ? "" : ` option ${option}`}: "${result.title}".${note} It is done already; nothing to carry out.`;
+    case "pending":
+      return `[inbox] Released: "${result.title}" is in front of the person as written, without your reading of it.${note} Wait for their decision.`;
+    default:
+      return `[inbox] Dismissed: "${result.title}".${note} Drop it; nothing to send.`;
+  }
+}
+
+/** The message body a remote session receives for a decision, release, or hand-off on its item. */
+function decisionMessageBody(item: { id: string; title: string }, decision: InboxFeedbackKind, outcome: InboxStatus, message: string, option: string | undefined, text: string): Record<string, unknown> {
+  return { item_id: item.id, title: item.title, decision, outcome, ...(option === undefined ? {} : { option }), message, text };
+}
+
+async function sendToSession(tx: Tx, session: string, body: Record<string, unknown>): Promise<void> {
+  await appendHangarMessage(tx, { sessionId: session, kind: INBOX_DECISION_MESSAGE_KIND, body });
+}
+
+/**
+ * Whether hangar session `session` still reads its messages: a canonical
+ * session the hangar queue wrote, neither stopped nor failed. A merged-away
+ * or missing node counts as ended. Takes a share lock, so a racing stop
+ * waits for the decision's transaction, and the message lands before the
+ * session's token dies.
+ */
+async function hangarSessionLive(tx: Tx, session: string): Promise<boolean> {
+  const result = await tx.execute<{ state: string | null; merged_into: string | null }>(sql`
+    SELECT metadata->>'state' AS state, merged_into FROM nodes
+    WHERE id = ${session}::uuid AND node_type = ${HANGAR_SESSION_NODE_TYPE} AND source_system = ${HANGAR_SOURCE_SYSTEM}
+    FOR SHARE
+  `);
+  const row = result.rows[0];
+  return row !== undefined && row.merged_into === null && row.state !== "stopped" && row.state !== "failed";
+}
+
+/** The item's hangar session, split by whether it is still live (`hangarSessionLive`). */
+async function itemSession(tx: Tx, metadata: Record<string, unknown>): Promise<{ live: string | null; ended: string | null }> {
+  const session = typeof metadata["session"] === "string" ? metadata["session"] : null;
+  if (session === null) return { live: null, ended: null };
+  return (await hangarSessionLive(tx, session)) ? { live: session, ended: null } : { live: null, ended: session };
 }
 
 /**
@@ -556,17 +791,19 @@ export interface DecideInboxItemResult {
  * from undigested. An accept of an item whose card has options must name
  * one the stored card offers (`InboxCardChangedError` otherwise: an agent
  * rewrote the card after it was opened); the feedback entry records it.
+ * An accept or send-back on an item whose hangar session has ended is
+ * refused (`InboxItemSessionEndedError`, module header).
  * Row-locked, written through the upsert path under a `human` ingest run,
  * so the revision trigger keeps the history. Pure Postgres.
  */
-export async function decideInboxItem(db: Database, id: string, input: DecideInboxItemInput): Promise<DecideInboxItemResult> {
+export async function decideInboxItem(db: Database, id: string, input: DecideInboxItemInput, options: InboxWriteOptions = {}): Promise<DecideInboxItemResult> {
   if (!(INBOX_DECISIONS as readonly string[]).includes(input.decision)) {
     throw new InvalidInboxItemError("decision", input.decision, `must be one of ${INBOX_DECISIONS.join(", ")}`);
   }
   if (input.option !== undefined && input.decision !== "accept") {
     throw new InvalidInboxItemError("option", input.option, "is taken only with accept");
   }
-  return writeInboxFeedback(db, id, input.decision, input);
+  return writeInboxFeedback(db, id, input.decision, input, options);
 }
 
 /**
@@ -574,13 +811,19 @@ export async function decideInboxItem(db: Database, id: string, input: DecideInb
  * agent could not open its artifact, and the person will decide anyway),
  * recording a `release` feedback entry. Refuses any other status.
  */
-export async function releaseInboxItem(db: Database, id: string, input: { message?: string; now?: Date } = {}): Promise<DecideInboxItemResult> {
-  return writeInboxFeedback(db, id, "release", input);
+export async function releaseInboxItem(db: Database, id: string, input: { message?: string; now?: Date } = {}, options: InboxWriteOptions = {}): Promise<DecideInboxItemResult> {
+  return writeInboxFeedback(db, id, "release", input, options);
 }
 
 const NEXT_AFTER: Record<InboxDecision | "release", InboxStatus> = { ...{ accept: "accepted", changes: "changes", dismiss: "dismissed" }, release: "pending" };
 
-async function writeInboxFeedback(db: Database, id: string, kind: InboxDecision | "release", input: { message?: string; option?: string; now?: Date }): Promise<DecideInboxItemResult> {
+async function writeInboxFeedback(
+  db: Database,
+  id: string,
+  kind: InboxDecision | "release",
+  input: { message?: string; option?: string; now?: Date },
+  options: InboxWriteOptions,
+): Promise<DecideInboxItemResult> {
   const requestedId = typeof id === "string" ? id.trim() : "";
   if (!UUID_RE.test(requestedId)) throw new InvalidLookupIdError(id, "must be a valid uuid");
   const message = (input.message ?? "").trim();
@@ -591,8 +834,15 @@ async function writeInboxFeedback(db: Database, id: string, kind: InboxDecision 
     throw new InvalidInboxItemError("message", `${message.slice(0, 40)}…`, `must be at most ${MAX_INBOX_FEEDBACK_LENGTH} characters`);
   }
 
-  const run = await openIngestRun(db, "human", { actor: "human" });
+  const actor = options.actor ?? "human";
+  // An accept of an outcome request also writes the session, under its own
+  // `hangar` run naming the person (hangar.ts module header); the binding is
+  // read unlocked here so the run opens before the transaction, and checked
+  // again under the lock.
+  let outcomeRun: IngestRunHandle | null = null;
+  const run = await openIngestRun(db, "human", { actor });
   try {
+    if (kind === "accept" && (await hasHangarOutcomeBinding(db, requestedId))) outcomeRun = await openIngestRun(db, HANGAR_SOURCE_SYSTEM, { actor });
     return await db.transaction(async (tx) => {
       let locked: { rows: { id: string; node_type: string; source_system: string; external_id: string; title: string; content: string; metadata: Record<string, unknown> }[] };
       try {
@@ -606,6 +856,9 @@ async function writeInboxFeedback(db: Database, id: string, kind: InboxDecision 
       }
       const existing = locked.rows[0];
       if (!existing) throw new NodeNotFoundError(requestedId);
+      // The person decided the card they read; a merge since may have folded
+      // it onto another they never saw (module header).
+      if (existing.id !== requestedId.toLowerCase()) throw new InboxCardChangedError(requestedId, input.option ?? null, existing.id);
       if (existing.node_type !== INBOX_ITEM_NODE_TYPE) throw new NotAnInboxItemError(existing.id, existing.node_type);
 
       const current = normalizeInboxItemMetadata(normalizeOccurredAt(existing.metadata));
@@ -619,11 +872,31 @@ async function writeInboxFeedback(db: Database, id: string, kind: InboxDecision 
         }
       }
 
-      const after = NEXT_AFTER[kind];
+      let after = NEXT_AFTER[kind];
+      const binding = readHangarOutcome(current);
+      let sessionOutcome: DecideInboxItemResult["sessionOutcome"] = null;
+      if (binding !== null && kind === "accept") {
+        // The outcome comes from the option id alone, and only off the
+        // canonical card: relabelled options are a card the person was not
+        // shown by the server (module header).
+        if (!isCanonicalOutcomeCard((current["options"] as ReviewOption[] | undefined) ?? [])) throw new InboxCardChangedError(existing.id, input.option ?? null);
+        const outcome = input.option === undefined ? undefined : OUTCOME_OF_OPTION[input.option];
+        if (outcome === undefined) throw new InvalidInboxItemError("option", input.option, "must be accept or table on a hangar outcome request");
+        if (outcomeRun === null) throw new InboxCardChangedError(existing.id, input.option ?? null);
+        const set = await unsafeSetHangarSessionOutcomeInTx(tx, outcomeRun, { id: binding.sessionId, outcome, actor });
+        sessionOutcome = { sessionId: set.session.id, outcome, changed: set.changed };
+        // The outcome is the whole action: nothing is left for an executor.
+        after = "done";
+      }
       const entry: InboxFeedback = { decision: kind, message, at: (input.now ?? new Date()).toISOString(), ...(input.option === undefined ? {} : { option: input.option }) };
       const feedback = [...(current["feedback"] as InboxFeedback[]), entry];
+      const { live: session, ended: endedSession } = await itemSession(tx, current);
+      // An ended session reads nothing more; only the person's explicit
+      // dismiss or release makes its item local (module header).
+      if (endedSession !== null && (kind === "accept" || kind === "changes")) throw new InboxItemSessionEndedError(existing.id, endedSession);
       // A decision answers the agent's hand-back (`needs_you`) and its re-queue note (`revision`).
       const { needs_you: _handedBack, revision: _answered, ...rest } = current;
+      if (endedSession !== null) delete rest["session"];
       const metadata = normalizeInboxItemMetadata({ ...rest, status: after, feedback });
 
       const prepared = unsafePrepareNodes(
@@ -642,11 +915,28 @@ async function writeInboxFeedback(db: Database, id: string, kind: InboxDecision 
       if (!row) throw new NodeUpsertFailedError(`decideInboxItem: upsert returned no row for node ${existing.id}`, 0, 0);
       const pane = typeof current["pane"] === "string" ? current["pane"] : null;
       const socket = typeof current["socket"] === "string" ? current["socket"] : null;
-      return { id: row.id, ingestRunId: run.id, before, after, title: existing.title, pane, socket };
+      if (session !== null) {
+        const item = { id: row.id, title: existing.title };
+        await sendToSession(tx, session, decisionMessageBody(item, kind, after, message, input.option, inboxNotifyText({ ...item, after }, message, input.option)));
+      }
+      return { id: row.id, ingestRunId: run.id, before, after, title: existing.title, pane, socket, session, endedSession, sessionOutcome };
     });
   } finally {
-    await closeIngestRun(db, run);
+    try {
+      if (outcomeRun !== null) await closeIngestRun(db, outcomeRun);
+    } finally {
+      await closeIngestRun(db, run);
+    }
   }
+}
+
+/** Whether the item `id` names (folded through merges) carries an outcome request binding. Unlocked. */
+async function hasHangarOutcomeBinding(db: Database, id: string): Promise<boolean> {
+  const result = await db.execute<{ bound: boolean }>(sql`
+    SELECT (metadata ? ${HANGAR_OUTCOME_KEY}) AS bound FROM nodes
+    WHERE id = (SELECT COALESCE(merged_into, id) FROM nodes WHERE id = ${id}::uuid) AND node_type = ${INBOX_ITEM_NODE_TYPE}
+  `);
+  return result.rows[0]?.bound === true;
 }
 
 // --- Re-ingest safety -----------------------------------------------------------
@@ -655,20 +945,51 @@ async function writeInboxFeedback(db: Database, id: string, kind: InboxDecision 
 const SETTLED_BY_PERSON: readonly InboxStatus[] = ["accepted", "dismissed", "done"];
 
 /**
- * The person's decisions survive an agent's re-write of the same item.
- * `feedback` is the person's: the stored history is kept whenever the
- * incoming one is shorter (an agent that did not carry it forward cannot
- * drop it). A stored accepted/dismissed/done status is not reset by an
+ * Statuses only the person's own paths move an item into — a decision
+ * (`decideInboxItem`: accepted, changes, dismissed) or a hand-off
+ * (`handOffInboxItem`: session). No agent write sets one: an agent that
+ * could would approve its own proposed action (hangar-queue, security
+ * review). Leaving one is the agent's (changes → pending or done,
+ * accepted → done, or back to pending with `needs_you`).
+ */
+export const PERSON_DECIDED_INBOX_STATUSES: readonly InboxStatus[] = ["accepted", "changes", "dismissed", "session"];
+
+/**
+ * The person's decisions survive an agent's re-write of the same item, and
+ * no agent write can make one. `feedback` is the person's: an agent's
+ * incoming feedback is ignored and the stored history kept (a new item
+ * starts with none). A new item is `pending` (or `undigested`, below)
+ * whatever status it was sent with. On a stored item, an incoming status
+ * among `PERSON_DECIDED_INBOX_STATUSES` that differs from the stored one is
+ * ignored, and a stored accepted/dismissed/done status is not reset by an
  * incoming `pending` — re-ingesting a signal the person already decided
  * must not put it back in front of them. Any other incoming status (the
  * agent moving changes → pending after a revision, accepted → done after
- * executing) is the agent's to set. Pure; both inputs normalized.
+ * executing) is the agent's to set. `session` and `hangar_outcome` are
+ * never the writer's to set (module header): an incoming one is dropped and
+ * the stored one kept; `requestInboxItem` stamps a session-bound caller's
+ * session, and `requestHangarOutcome` its binding, afterwards. A stored
+ * binding also pins the card (question, options, recommend, on_accept) to
+ * the stored one, as defense in depth behind the reserved key: only
+ * `requestHangarOutcome` rewrites it, after this. Pure; both inputs
+ * normalized.
  */
 export function carryForwardInboxDecisions(incoming: Record<string, unknown>, stored: Record<string, unknown> | null): Record<string, unknown> {
-  if (stored === null) return withDigestion({ ...incoming });
-  const merged = { ...incoming };
-  const storedFeedback = (stored["feedback"] as InboxFeedback[] | undefined) ?? [];
-  if (((incoming["feedback"] as InboxFeedback[] | undefined) ?? []).length < storedFeedback.length) merged["feedback"] = storedFeedback;
+  const { session: _notTheWriters, [HANGAR_OUTCOME_KEY]: _notTheirsEither, feedback: _notTheAgents, ...written } = incoming;
+  if (stored === null) return withDigestion({ ...written, status: "pending", feedback: [] });
+  const merged: Record<string, unknown> = {
+    ...written,
+    feedback: (stored["feedback"] as InboxFeedback[] | undefined) ?? [],
+    ...(typeof stored["session"] === "string" ? { session: stored["session"] } : {}),
+    ...(stored[HANGAR_OUTCOME_KEY] !== undefined ? { [HANGAR_OUTCOME_KEY]: stored[HANGAR_OUTCOME_KEY] } : {}),
+  };
+  if (stored[HANGAR_OUTCOME_KEY] !== undefined) {
+    for (const key of CARD_KEYS) {
+      if (stored[key] === undefined) delete merged[key];
+      else merged[key] = stored[key];
+    }
+  }
+  if (PERSON_DECIDED_INBOX_STATUSES.includes(incoming["status"] as InboxStatus) && incoming["status"] !== stored["status"]) merged["status"] = stored["status"];
   // An executor that cannot carry out an accepted item hands it back by
   // setting `needs_you` (why); that is the one way pending overrides accepted.
   const handBack = stored["status"] === "accepted" && typeof incoming["needs_you"] === "string" && incoming["needs_you"].trim() !== "";
@@ -734,45 +1055,315 @@ export interface RequestInboxItemInput {
   metadata: Record<string, unknown>;
   /** Recorded on the ingest run, e.g. "inbox-cli". */
   actor?: string;
+  /**
+   * The hangar session the admitting token is bound to — server-supplied,
+   * never from the body (module header). When set, the item records it and
+   * drops any `pane`/`socket`, so decisions go to the session's messages.
+   */
+  session?: string;
+}
+
+export interface RequestInboxItemResult {
+  id: string;
+  action: string;
+  ingestRunId: string;
+  status: InboxStatus;
+  /** The hangar session the item's decisions go to, or null for a local item. */
+  session: string | null;
+}
+
+type StoredInboxRow = { id: string; node_type: string; metadata: Record<string, unknown> };
+
+/** The node the request's key names (any type, merged or not), with its metadata under the contract or null when it is not an inbox item or breaks the contract. */
+async function readRequestTarget(db: Database | Tx, externalId: string, lock: boolean): Promise<{ row: StoredInboxRow | null; stored: Record<string, unknown> | null }> {
+  let result: { rows: StoredInboxRow[] };
+  try {
+    result = await db.execute<StoredInboxRow>(sql`
+      SELECT id, node_type, metadata FROM nodes WHERE source_system = ${INBOX_SOURCE_SYSTEM} AND external_id = ${externalId}
+      ${lock ? sql`FOR UPDATE` : sql``}
+    `);
+  } catch (err) {
+    throw new LookupFailedError(`requestInboxItem lookup failed${formatPgInfo(asPgError(err))}`, "requestInboxItem", { cause: err });
+  }
+  const row = result.rows[0] ?? null;
+  if (row === null || row.node_type !== INBOX_ITEM_NODE_TYPE) return { row, stored: null };
+  try {
+    return { row, stored: normalizeInboxItemMetadata(normalizeOccurredAt(row.metadata)) };
+  } catch {
+    return { row, stored: null };
+  }
+}
+
+/**
+ * A session-bound caller writes only a new key or an item its own session
+ * filed: a stored item with another session, or with none (a local pane's,
+ * a person's, an ingest's), or a node that is not a readable inbox item, is
+ * refused.
+ */
+function assertSessionMayResend(target: { row: StoredInboxRow | null; stored: Record<string, unknown> | null }, session: string | undefined): void {
+  if (session === undefined || target.row === null) return;
+  if (target.stored === null || target.stored["session"] !== session) throw new InboxItemNotThisSessionError(target.row.id, session, "re-send");
+}
+
+/**
+ * Without a binding (a generic request), a stored item carrying one is
+ * refused. With one (`requestHangarOutcome`), the key must be new or hold
+ * an item already bound to the same session: anything else at it was not
+ * written by this path, and taking it over would carry its fields forward.
+ */
+function assertBindingMayWrite(target: { row: StoredInboxRow | null; stored: Record<string, unknown> | null }, binding: { session_id: string } | undefined, itemLabel: string): void {
+  if (binding === undefined) {
+    assertNotHangarOutcomeItem(itemLabel, target.stored);
+    return;
+  }
+  if (target.row === null) return;
+  const stored = target.stored === null ? null : readHangarOutcome(target.stored);
+  if (stored === null || stored.sessionId !== binding.session_id) {
+    throw new ReservedInboxItemError(itemLabel, "the key is held by an item that is not this session's outcome request; nothing was filed");
+  }
+}
+
+/** A node's natural key as the upsert stores it (trimmed), for matching a pre-read against what the upsert returns. */
+function nodeKey(sourceSystem: string, externalId: string): string {
+  return `${sourceSystem.trim()}\u0000${externalId.trim()}`;
+}
+
+/**
+ * brain_write's counterpart of `assertSessionMayResend`, for a session-bound
+ * caller (hangar-queue decision 9): every item that is an inbox item, or
+ * whose key names a stored one, must be a new key or an item `session`
+ * filed. One statement for the batch, run before any ingest run opens;
+ * throws `InboxItemNotThisSessionError` naming the first offender, so the
+ * batch writes nothing. Keys are matched as the upsert stores them
+ * (trimmed). Returns the keys no row held, for
+ * `assertSessionCreatedAbsentKeys` to check inside the write's transaction:
+ * this read takes no lock, so another writer can insert one of them before
+ * the upsert does.
+ */
+export async function assertSessionMayWriteInboxItems(
+  db: Database,
+  session: string,
+  items: readonly { nodeType: string; sourceSystem: string; externalId: string }[],
+): Promise<ReadonlySet<string>> {
+  const absent = new Set<string>();
+  if (items.length === 0) return absent;
+  const own = session.toLowerCase();
+  let result: { rows: { id: string; node_type: string; source_system: string; external_id: string; metadata: Record<string, unknown> }[] };
+  try {
+    result = await db.execute(sql`
+      SELECT id, node_type, source_system, external_id, metadata FROM nodes
+      WHERE (source_system, external_id) IN (${sql.join(
+        items.map((i) => sql`(${i.sourceSystem.trim()}, ${i.externalId.trim()})`),
+        sql.raw(", "),
+      )})`);
+  } catch (err) {
+    throw new LookupFailedError(`assertSessionMayWriteInboxItems query failed${formatPgInfo(asPgError(err))}`, "requestInboxItem", { cause: err });
+  }
+  const stored = new Map(result.rows.map((r) => [nodeKey(r.source_system, r.external_id), r]));
+  for (const item of items) {
+    const key = nodeKey(item.sourceSystem, item.externalId);
+    const row = stored.get(key);
+    if (row === undefined) {
+      absent.add(key);
+      continue;
+    }
+    if (item.nodeType.trim() !== INBOX_ITEM_NODE_TYPE && row.node_type !== INBOX_ITEM_NODE_TYPE) continue;
+    let metadata: Record<string, unknown> | null = null;
+    if (row.node_type === INBOX_ITEM_NODE_TYPE) {
+      try {
+        metadata = normalizeInboxItemMetadata(normalizeOccurredAt(row.metadata));
+      } catch {
+        // A stored row past the contract is no session's to re-send.
+      }
+    }
+    if (metadata === null || metadata["session"] !== own) throw new InboxItemNotThisSessionError(row.id, own, "re-send");
+  }
+  return absent;
+}
+
+/**
+ * The in-transaction half of `assertSessionMayWriteInboxItems`, mirroring
+ * `requestInboxItem`'s `action !== "created"` check: a key the pre-read found
+ * absent must come back `created`. Anything else means another writer
+ * inserted it in between and the upsert just overwrote that row, so this
+ * throws `InboxItemNotThisSessionError` for it; run as the upsert's
+ * `beforeCommit`, the throw rolls the whole batch back.
+ */
+export function assertSessionCreatedAbsentKeys(
+  session: string,
+  absent: ReadonlySet<string>,
+  rows: readonly { id: string; sourceSystem: string; externalId: string; action: string }[],
+): void {
+  for (const row of rows) {
+    if (row.action !== "created" && absent.has(nodeKey(row.sourceSystem, row.externalId))) throw new InboxItemNotThisSessionError(row.id, session.toLowerCase(), "re-send");
+  }
 }
 
 /**
  * Queues (or refreshes) one inbox item for a caller without MCP — a live
  * Claude session in another directory, through `bin/inbox request`. Same
- * contract and same re-ingest protection as brain_write; attributed to an
- * `agent` ingest run so the write is identifiable and revertible.
+ * contract and same re-ingest protection as brain_write (the body's
+ * `feedback` and `session` are ignored, and its status never makes a
+ * decision: `carryForwardInboxDecisions`); attributed to an `agent` ingest
+ * run so the write is identifiable and revertible. A session-bound caller
+ * (`session`) may re-send only its own session's items
+ * (`InboxItemNotThisSessionError` otherwise, before any run opens and again
+ * under the row lock, so a racing writer cannot slip one in); the stored
+ * row is locked for the read-modify-write. A key reserved for outcome
+ * requests, or a stored item carrying a binding, is refused
+ * (`ReservedInboxItemError`, module header) before anything is written.
  */
-export async function requestInboxItem(db: Database, input: RequestInboxItemInput): Promise<{ id: string; action: string; ingestRunId: string; status: InboxStatus }> {
+export async function requestInboxItem(db: Database, input: RequestInboxItemInput): Promise<RequestInboxItemResult> {
+  return fileInboxItem(db, input, undefined);
+}
+
+/** `requestInboxItem`, binding the item to an outcome request when `binding` is given (only `requestHangarOutcome` gives one). */
+async function fileInboxItem(db: Database, input: RequestInboxItemInput, binding: { session_id: string; requested: HangarOutcome } | undefined): Promise<RequestInboxItemResult> {
   const itemLabel = `(${INBOX_SOURCE_SYSTEM}/${input.externalId})`;
-  const incoming = normalizeInboxItemMetadata(normalizeOccurredAt(input.metadata, { itemLabel }), { itemLabel });
-  const stored = await loadStoredInboxMetadata(db, [{ sourceSystem: INBOX_SOURCE_SYSTEM, externalId: input.externalId }]);
-  const metadata = carryForwardInboxDecisions(incoming, stored.get(`${INBOX_SOURCE_SYSTEM}\u0000${input.externalId}`) ?? null);
-  const node = { nodeType: INBOX_ITEM_NODE_TYPE, sourceSystem: INBOX_SOURCE_SYSTEM, externalId: input.externalId, title: input.title, content: input.content, metadata };
-  const prepared = unsafePrepareNodes([node], DEFAULT_MAX_CONTENT_LENGTH, DEFAULT_MAX_METADATA_LENGTH, DEFAULT_MAX_TITLE_LENGTH);
+  // A body's `session` is ignored, valid or not: only the server names one.
+  // Its `feedback` likewise: only the person's decisions write it; and its
+  // `hangar_outcome`: only requestHangarOutcome binds one.
+  const { session: _fromBody, feedback: _notTheAgents, [HANGAR_OUTCOME_KEY]: _notABinding, ...bodyMetadata } = input.metadata;
+  if (binding === undefined) assertNoHangarOutcomeKeys([{ sourceSystem: INBOX_SOURCE_SYSTEM, externalId: input.externalId, label: itemLabel }]);
+  const incoming = normalizeInboxItemMetadata(normalizeOccurredAt(bodyMetadata, { itemLabel }), { itemLabel });
+  const session = input.session?.toLowerCase();
+  const pre = await readRequestTarget(db, input.externalId, false);
+  assertSessionMayResend(pre, session);
+  assertBindingMayWrite(pre, binding, itemLabel);
 
   const run = await openIngestRun(db, "agent", { actor: input.actor ?? "inbox-cli" });
   try {
-    let written: { rows: UpsertNodeRow[] };
-    try {
-      written = await db.execute<UpsertNodeRow>(unsafeBuildUpsertNodesQuery(prepared, run.id));
-    } catch (err) {
-      throw unsafeWrapNodeWriteError(err, prepared);
-    }
-    const row = written.rows[0];
-    if (!row) throw new NodeUpsertFailedError(`requestInboxItem: upsert returned no row for ${input.externalId}`, 0, 0);
-    return { id: row.id, action: row.action, ingestRunId: run.id, status: metadata["status"] as InboxStatus };
+    return await db.transaction(async (tx) => {
+      const target = await readRequestTarget(tx, input.externalId, true);
+      assertSessionMayResend(target, session);
+      assertBindingMayWrite(target, binding, itemLabel);
+      let metadata = carryForwardInboxDecisions(incoming, target.stored);
+      if (session !== undefined) {
+        const { pane: _pane, socket: _socket, ...rest } = metadata;
+        metadata = normalizeInboxItemMetadata({ ...rest, session }, { itemLabel });
+      }
+      if (binding !== undefined) {
+        // A bound item never reaches a session or a pane, and always carries
+        // the canonical card `requestHangarOutcome` built (module header).
+        const { session: _session, pane: _pane, socket: _socket, ...rest } = metadata;
+        const card = Object.fromEntries(CARD_KEYS.flatMap((key) => (incoming[key] === undefined ? [] : [[key, incoming[key]]])));
+        for (const key of CARD_KEYS) delete rest[key];
+        metadata = normalizeInboxItemMetadata({ ...rest, ...card, [HANGAR_OUTCOME_KEY]: binding }, { itemLabel });
+      }
+      const node = { nodeType: INBOX_ITEM_NODE_TYPE, sourceSystem: INBOX_SOURCE_SYSTEM, externalId: input.externalId, title: input.title, content: input.content, metadata };
+      const prepared = unsafePrepareNodes([node], DEFAULT_MAX_CONTENT_LENGTH, DEFAULT_MAX_METADATA_LENGTH, DEFAULT_MAX_TITLE_LENGTH);
+      let written: { rows: UpsertNodeRow[] };
+      try {
+        written = await tx.execute<UpsertNodeRow>(unsafeBuildUpsertNodesQuery(prepared, run.id));
+      } catch (err) {
+        throw unsafeWrapNodeWriteError(err, prepared);
+      }
+      const row = written.rows[0];
+      if (!row) throw new NodeUpsertFailedError(`requestInboxItem: upsert returned no row for ${input.externalId}`, 0, 0);
+      // No row was there to lock, but one is now: another writer inserted the
+      // key between the read and this upsert, which just overwrote it. Roll
+      // back rather than take that item.
+      if (session !== undefined && target.row === null && row.action !== "created") throw new InboxItemNotThisSessionError(row.id, session, "re-send");
+      if (binding !== undefined && target.row === null && row.action !== "created") throw new ReservedInboxItemError(itemLabel, "another writer took the key while this request was filed; nothing was filed");
+      return { id: row.id, action: row.action, ingestRunId: run.id, status: metadata["status"] as InboxStatus, session: typeof metadata["session"] === "string" ? metadata["session"] : null };
+    });
   } finally {
     await closeIngestRun(db, run);
   }
+}
+
+export const MAX_HANGAR_OUTCOME_NOTE_LENGTH = 2000;
+
+export interface RequestHangarOutcomeInput {
+  sessionId: string;
+  /** The outcome the agent asks for: one of `HANGAR_OUTCOMES`. */
+  outcome: string;
+  /** Why, for the person (1–`MAX_HANGAR_OUTCOME_NOTE_LENGTH` characters). */
+  note: string;
+  /** The asking client; recorded on the ingest run. */
+  actor?: string;
+}
+
+export interface RequestHangarOutcomeResult extends RequestInboxItemResult {
+  sessionId: string;
+  requested: HangarOutcome;
+}
+
+/**
+ * An agent asks the person to accept or table an ended hangar session
+ * (module header): files, or refreshes, the inbox item keyed
+ * `hangar-outcome:<session id>`, with the canonical card
+ * (`HANGAR_OUTCOME_OPTIONS`, the requested one recommended), a server-written
+ * title and content with the agent's note quoted last ("Requested by
+ * <actor>:"), and the `hangar_outcome` binding. The key must be new or hold
+ * this session's own request (`ReservedInboxItemError` otherwise); a bound
+ * item never carries `session`, `pane`, or `socket`. Sets no
+ * outcome. Refuses a session that cannot take one now (not ended, or already
+ * released: `HangarOutcomeRefusedError`) before anything is written. One
+ * item per session: a repeat request while it is pending updates it; once
+ * the person has decided or dismissed it, the stored status stands
+ * (carryForwardInboxDecisions) and is returned. Never for a session-bound
+ * caller: the MCP tool is refused to session tokens.
+ */
+export async function requestHangarOutcome(db: Database, input: RequestHangarOutcomeInput): Promise<RequestHangarOutcomeResult> {
+  if (typeof input.outcome !== "string" || !(HANGAR_OUTCOMES as readonly string[]).includes(input.outcome)) {
+    throw new InvalidInboxItemError("outcome", input.outcome, `must be one of ${HANGAR_OUTCOMES.join(", ")}`);
+  }
+  const requested = input.outcome as HangarOutcome;
+  const note = typeof input.note === "string" ? input.note.trim() : "";
+  if (note === "" || note.length > MAX_HANGAR_OUTCOME_NOTE_LENGTH || CONTROL_CHAR.test(note)) {
+    throw new InvalidInboxItemError("note", input.note, `must say why, in 1 to ${MAX_HANGAR_OUTCOME_NOTE_LENGTH} characters without control characters (other than newline and tab)`);
+  }
+  const session = await getSessionTakingOutcome(db, input.sessionId);
+  const option = requested === "accepted" ? "accept" : "table";
+  const actor = input.actor ?? "agent";
+  const shortId = session.id.slice(0, 8);
+  // The server's facts come first and the agent's note last, quoted line by
+  // line, so nothing the agent wrote can read as the server's (module header).
+  const lines = [
+    `**Accept or Table releases this hangar session: hangar removes its container and deletes its disk at its next check-in.** You can change your choice until then.`,
+    "",
+    `- Session: \`${session.id}\` (${session.state}, ${session.flavor})`,
+    `- Repo: ${markdownCodeSpan(quoteHangarRepo(session.repo))}`,
+    ...(session.failureReason === null ? [] : [`- Failure reason: ${session.failureReason}`]),
+    ...(session.outcome === null ? [] : [`- Current outcome: ${session.outcome}`]),
+    `- Asked for: ${option}`,
+    "",
+    "---",
+    "",
+    `Requested by ${actor}:`,
+    "",
+    ...note.split("\n").map((line) => (line.trim() === "" ? ">" : `> ${line}`)),
+  ];
+  const result = await fileInboxItem(
+    db,
+    {
+      externalId: `${HANGAR_OUTCOME_KEY_PREFIX}${session.id}`,
+      title: fitText(`${option === "accept" ? "Accept" : "Table"} hangar session ${shortId} (repo ${quoteHangarRepo(session.repo)})`, DEFAULT_MAX_TITLE_LENGTH) as string,
+      content: fitText(lines.join("\n"), DEFAULT_MAX_CONTENT_LENGTH) as string,
+      metadata: {
+        source: HANGAR_SOURCE_SYSTEM,
+        action: "hangar_outcome",
+        question: HANGAR_OUTCOME_QUESTION,
+        options: HANGAR_OUTCOME_OPTIONS.map((o) => ({ ...o })),
+        recommend: option,
+      },
+      actor,
+    },
+    { session_id: session.id, requested },
+  );
+  return { ...result, sessionId: session.id, requested };
 }
 
 /**
  * The executor's last step: an accepted item (or one worked in an
  * interactive session) becomes done, with a
  * `**Done:**` line put at the top of its content. Refuses anything not
- * accepted. Row-locked; attributed to an `agent` ingest run.
+ * accepted. Row-locked; attributed to an `agent` ingest run. With
+ * `session` (a session-bound caller's), only an item that session filed
+ * may be completed (`InboxItemNotThisSessionError` otherwise).
  */
-export async function completeInboxItem(db: Database, id: string, note: string, options: { actor?: string } = {}): Promise<{ id: string; ingestRunId: string }> {
+export async function completeInboxItem(db: Database, id: string, note: string, options: { actor?: string; session?: string } = {}): Promise<{ id: string; ingestRunId: string }> {
   const requestedId = typeof id === "string" ? id.trim() : "";
   if (!UUID_RE.test(requestedId)) throw new InvalidLookupIdError(id, "must be a valid uuid");
   const trimmed = note.trim();
@@ -789,8 +1380,10 @@ export async function completeInboxItem(db: Database, id: string, note: string, 
       `);
       const existing = locked.rows[0];
       if (!existing) throw new NodeNotFoundError(requestedId);
+      if (existing.id !== requestedId.toLowerCase()) throw new InboxCardChangedError(requestedId, null, existing.id);
       if (existing.node_type !== INBOX_ITEM_NODE_TYPE) throw new NotAnInboxItemError(existing.id, existing.node_type);
       const current = normalizeInboxItemMetadata(normalizeOccurredAt(existing.metadata));
+      if (options.session !== undefined && current["session"] !== options.session.toLowerCase()) throw new InboxItemNotThisSessionError(existing.id, options.session);
       // accepted: the executor did it. session: the person did it in the session they opened.
       if (current["status"] !== "accepted" && current["status"] !== "session") throw new InboxDecisionConflictError(existing.id, current["status"] as string);
       const { needs_you: _ignored, ...rest } = current;
@@ -841,10 +1434,18 @@ export interface HandOffInboxItemInput {
  * changes, or session (re-opening after the earlier session was closed).
  * The session takes it from there: re-queuing a draft with `inbox request`
  * from the same pane returns it to pending, and the person's decision is
- * prompted back to that pane like any session item. Row-locked, under a
- * `human` ingest run. Pure Postgres.
+ * prompted back to that pane like any session item. An item a hangar
+ * session filed tells that session it was taken over (a message, in the
+ * same transaction, unless the session has ended) and drops `session`, so
+ * later decisions go to the local pane. Row-locked, under a `human` ingest
+ * run. Pure Postgres.
  */
-export async function handOffInboxItem(db: Database, id: string, input: HandOffInboxItemInput): Promise<{ id: string; ingestRunId: string; before: InboxStatus }> {
+export async function handOffInboxItem(
+  db: Database,
+  id: string,
+  input: HandOffInboxItemInput,
+  options: InboxWriteOptions = {},
+): Promise<{ id: string; ingestRunId: string; before: InboxStatus; session: string | null }> {
   const requestedId = typeof id === "string" ? id.trim() : "";
   if (!UUID_RE.test(requestedId)) throw new InvalidLookupIdError(id, "must be a valid uuid");
   for (const [field, value] of [["pane", input.pane], ["socket", input.socket], ["tab", input.tab]] as const) {
@@ -852,7 +1453,7 @@ export async function handOffInboxItem(db: Database, id: string, input: HandOffI
       throw new InvalidInboxItemError(field, value, "is required, without control characters");
     }
   }
-  const run = await openIngestRun(db, "human", { actor: "human" });
+  const run = await openIngestRun(db, "human", { actor: options.actor ?? "human" });
   try {
     return await db.transaction(async (tx) => {
       let locked: { rows: { id: string; node_type: string; source_system: string; external_id: string; title: string; content: string; metadata: Record<string, unknown> }[] };
@@ -867,12 +1468,14 @@ export async function handOffInboxItem(db: Database, id: string, input: HandOffI
       }
       const existing = locked.rows[0];
       if (!existing) throw new NodeNotFoundError(requestedId);
+      if (existing.id !== requestedId.toLowerCase()) throw new InboxCardChangedError(requestedId, null, existing.id);
       if (existing.node_type !== INBOX_ITEM_NODE_TYPE) throw new NotAnInboxItemError(existing.id, existing.node_type);
       const current = normalizeInboxItemMetadata(normalizeOccurredAt(existing.metadata));
       const before = current["status"] as InboxStatus;
       if (!INBOX_HANDOFF_STATUSES.includes(before)) throw new InboxDecisionConflictError(existing.id, before);
       const feedback = [...(current["feedback"] as InboxFeedback[]), { decision: "session", message: `opened in herdr tab ${input.tab}`, at: (input.now ?? new Date()).toISOString() }];
-      const { needs_you: _handedBack, ...rest } = current;
+      const { live: session } = await itemSession(tx, current);
+      const { needs_you: _handedBack, session: _remote, ...rest } = current;
       const metadata = normalizeInboxItemMetadata({ ...rest, status: "session", pane: input.pane, socket: input.socket, session_tab: input.tab, feedback });
       const prepared = unsafePrepareNodes(
         [{ nodeType: existing.node_type, sourceSystem: existing.source_system, externalId: existing.external_id, title: existing.title, content: existing.content, metadata }],
@@ -888,7 +1491,11 @@ export async function handOffInboxItem(db: Database, id: string, input: HandOffI
       }
       const row = written.rows[0];
       if (!row) throw new NodeUpsertFailedError(`handOffInboxItem: upsert returned no row for node ${existing.id}`, 0, 0);
-      return { id: row.id, ingestRunId: run.id, before };
+      if (session !== null) {
+        const text = `[inbox] "${existing.title}" was taken over in a local session; stop work on it. Don't run inbox done for it.`;
+        await sendToSession(tx, session, decisionMessageBody({ id: row.id, title: existing.title }, "session", "session", "", undefined, text));
+      }
+      return { id: row.id, ingestRunId: run.id, before, session };
     });
   } finally {
     await closeIngestRun(db, run);

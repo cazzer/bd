@@ -32,16 +32,38 @@ export {
   InvalidListOptionError,
   InvalidWorkItemError,
   BeadsProjectConflictError,
+  InvalidCheckoutPathError,
   NotAWorkItemError,
   NotAnInboxItemError,
   InvalidInboxItemError,
   InboxDecisionConflictError,
   InboxCardChangedError,
+  InboxItemNotThisSessionError,
+  InboxItemSessionEndedError,
   InvalidViewError,
   InvalidEventTimeError,
   InvalidVocabularySliceError,
   InvalidTranscriptCorrectionError,
   InvalidMeetingContextError,
+  InvalidClientNameError,
+  ReservedClientNameError,
+  ClientTokenExistsError,
+  ClientTokenNotFoundError,
+  InvalidHangarSessionError,
+  HangarSessionNotFoundError,
+  HangarTransitionError,
+  HangarSessionNotClaimedByError,
+  HangarOutcomeRefusedError,
+  HangarEndedSessionChangeError,
+  ReservedInboxItemError,
+  ReservedHangarNodeError,
+  ReservedHangarEdgeError,
+  HangarSessionMergeError,
+  HangarOutcomeMergeError,
+  InvalidRelayActionError,
+  RelayActionPendingError,
+  RelayActionNotFoundError,
+  RelayActionNotClaimedByError,
 } from "./errors.js";
 
 // `asPgError`/`PgErrorLike` are re-exported (not just used internally) so
@@ -51,7 +73,7 @@ export {
 // the drizzle/node-postgres error-unwrapping this package already does —
 // that unwrapping is infrastructure, not business logic, and duplicating
 // it at the MCP boundary would be the actual layering violation.
-export { asPgError, isDrizzleQueryError, type PgErrorLike } from "./sql-helpers.js";
+export { asPgError, isDrizzleQueryError, type PgErrorLike, type Tx } from "./sql-helpers.js";
 
 export {
   openIngestRun,
@@ -191,6 +213,7 @@ export {
   type RetractEdgeResult,
   type ReweightEdgeInput,
   type ReweightEdgeResult,
+  type HumanWriteOptions,
 } from "./human-writes.js";
 
 // Pure helpers for the repo-markdown seed script (bd-vt2.6, task 6.1) —
@@ -266,6 +289,26 @@ export {
   type BuildListNodesQueryParams,
 } from "./list.js";
 
+// Finding (search-results-view change): optional text plus node types,
+// projects, and reviews-only, with facet counts, in one statement. See
+// find.ts's module header.
+export {
+  findNodes,
+  buildFindNodesQuery,
+  resolveFindNodesOptions,
+  DEFAULT_FIND_LIMIT,
+  MAX_FIND_LIMIT,
+  MAX_FIND_OFFSET,
+  MAX_FIND_TEXT_LENGTH,
+  MAX_FACET_VALUES,
+  type FindNodesOptions,
+  type FoundNode,
+  type FacetCount,
+  type FindNodesFacets,
+  type FindNodesResult,
+  type BuildFindNodesQueryParams,
+} from "./find.js";
+
 // Work items (work-items change): the lifecycle contract, the patch
 // primitive, dependency edge conventions, and readiness. See
 // work-items.ts's module header.
@@ -325,13 +368,38 @@ export {
 // See beads-ingest.ts.
 export {
   ingestBeadsCheckout,
+  computeBeadsIngest,
+  applyBeadsIngest,
+  parseBeadsIssues,
+  createIngestBdRunner,
+  defaultRunBd,
   BEADS_PROJECT_NODE_TYPE,
   BEADS_INGEST_ACTOR,
   BD_TIMEOUT_MS,
   type RunBd,
+  type IngestBdRunnerOptions,
+  type PriorReviewThread,
+  type PriorReviewThreads,
+  type ComputeBeadsIngestOptions,
+  type ComputedBeadsIngest,
+  type ApplyBeadsIngestOptions,
   type IngestBeadsCheckoutOptions,
   type IngestBeadsCheckoutResult,
 } from "./beads-ingest.js";
+
+// Registering a beads project without running bd (register-beads-project).
+// See beads-registration.ts.
+export {
+  registerBeadsProject,
+  checkLocalCheckout,
+  checkRemoteCheckoutPath,
+  MAX_CHECKOUT_PATH_LENGTH,
+  type RegisterBeadsProjectOptions,
+  type RegisterBeadsProjectResult,
+} from "./beads-registration.js";
+
+// Host-only binaries (tailnet-hosting decision 8). See host-binaries.ts.
+export { HostBinaryUnavailableError, findOnPath, type HostBinary } from "./host-binaries.js";
 
 // Work board read (live-beads-board change). See board.ts.
 export {
@@ -354,6 +422,20 @@ export {
   type WorkBoardOptions,
   type BeadsProject,
 } from "./board.js";
+
+// Roadmap read (roadmap-milestones change): milestones and epics of the
+// chosen projects with progress rolled up from their items, in one
+// statement sharing the board's ancestor walk. See roadmap.ts.
+export {
+  getRoadmap,
+  buildRoadmapQuery,
+  MAX_ROADMAP_ROWS,
+  type Roadmap,
+  type RoadmapEpic,
+  type RoadmapMilestone,
+  type RoadmapOptions,
+  type RoadmapProgress,
+} from "./roadmap.js";
 
 // The pending review queue (review-queue change): every pending review
 // across the registered projects, oldest first, in one statement. See
@@ -388,6 +470,8 @@ export {
   MAX_REVIEW_SUMMARY_LENGTH,
   MAX_REVIEW_COMMENTS,
   MAX_REVIEW_COMMENT_LENGTH,
+  MAX_REVIEW_DECISION_MESSAGE_LENGTH,
+  REVIEW_DECISION_MESSAGE_REFUSED_CHARS,
   MAX_REVIEW_COMMENT_AUTHOR_LENGTH,
   MAX_REVIEW_COMMENTS_CHARS,
   MAX_REVIEW_QUESTION_LENGTH,
@@ -411,12 +495,21 @@ export {
   normalizeReviewComments,
   reviewCard,
   isInsideReviewRoot,
+  MAX_DECISION_IMAGES,
+  MAX_DECISION_IMAGE_BYTES,
+  MAX_DECISION_IMAGE_PATH_LENGTH,
+  DECISION_IMAGE_TYPES,
+  decisionImagePathPattern,
+  isDecisionImagePath,
+  decisionCommentImagesBlock,
+  decisionMessageBudget,
   type ReviewMetadata,
   type ReviewOption,
   type ReviewAttachment,
   type ReviewAttachmentKind,
   type ReviewAttachmentPair,
   type ReviewImageAttachment,
+  type ReviewVideoAttachment,
   type ReviewSourceAttachment,
   type ReviewCard,
   type InvalidReview,
@@ -544,7 +637,19 @@ export {
   listInbox,
   decideInboxItem,
   carryForwardInboxDecisions,
+  PERSON_DECIDED_INBOX_STATUSES,
   requestInboxItem,
+  requestHangarOutcome,
+  HANGAR_OUTCOME_KEY,
+  HANGAR_OUTCOME_KEY_PREFIX,
+  HANGAR_OUTCOME_OPTIONS,
+  HANGAR_OUTCOME_QUESTION,
+  isHangarOutcomeKey,
+  assertNoHangarOutcomeKeys,
+  assertNotHangarOutcomeItem,
+  MAX_HANGAR_OUTCOME_NOTE_LENGTH,
+  assertSessionCreatedAbsentKeys,
+  assertSessionMayWriteInboxItems,
   completeInboxItem,
   handOffInboxItem,
   INBOX_FEEDBACK_KINDS,
@@ -574,7 +679,13 @@ export {
   type InboxList,
   type ListInboxOptions,
   type DecideInboxItemInput,
+  type InboxWriteOptions,
   type DecideInboxItemResult,
+  inboxNotifyText,
+  type RequestInboxItemResult,
+  type RequestHangarOutcomeInput,
+  type RequestHangarOutcomeResult,
+  type InboxHangarOutcome,
 } from "./inbox.js";
 
 export {
@@ -646,3 +757,193 @@ export {
   type SetMeetingContextResult,
   type SpeakerName,
 } from "./meeting-context.js";
+export {
+  createClientToken,
+  listClientTokens,
+  revokeClientToken,
+  verifyClientToken,
+  hasLiveToken,
+  createSessionToken,
+  revokeSessionTokens,
+  sessionTokenClient,
+  isClientTokenScope,
+  CLIENT_TOKEN_PREFIX,
+  CLIENT_NAME_PATTERN,
+  type CreatedClientToken,
+  type ClientTokenListing,
+  type VerifiedClientToken,
+  type CreatedSessionToken,
+} from "./client-tokens.js";
+export type { ClientTokenScope } from "@breakdown/db";
+
+export {
+  admitRequest,
+  credentialFrom,
+  forwardedAddressesFrom,
+  isLoopbackAddress,
+  normalizeAllowedHost,
+  LOOPBACK_HOST_NAMES,
+  TOKEN_COOKIE_NAME,
+  UNAUTHORIZED_HEADERS,
+  type PresentedCredential,
+  type AdmissionRequest,
+  type AdmissionPolicy,
+  type Admission,
+} from "./admission.js";
+
+// The hangar queue (hangar-queue change): hangar_session nodes, their
+// contract and state machine, claiming with session tokens, check-ins and
+// status, capacity and why a queued session waits (hangar-capacity), and
+// per-session messages. See hangar.ts's module header.
+export {
+  HANGAR_SESSION_NODE_TYPE,
+  HANGAR_SOURCE_SYSTEM,
+  RUN_BY_EDGE_TYPE,
+  HANGAR_FLAVORS,
+  HANGAR_SESSION_STATES,
+  HANGAR_OUTCOMES,
+  HANGAR_FINAL_STATES,
+  HANGAR_CHECK_IN_INTERVAL_S,
+  MAX_HANGAR_WAIT_S,
+  MAX_HANGAR_MESSAGES,
+  DEFAULT_HANGAR_SESSIONS_LIMIT,
+  MAX_HANGAR_SESSIONS_LIMIT,
+  MAX_HANGAR_NAME_LENGTH,
+  MAX_HANGAR_REPO_LENGTH,
+  MAX_HANGAR_FIELD_LENGTH,
+  MAX_HANGAR_DISK_PATH_LENGTH,
+  MAX_HANGAR_REQUEUE_REASON_LENGTH,
+  MAX_HANGAR_FAILURE_REASON_LENGTH,
+  MAX_CLAIM_CANDIDATES,
+  MAX_HANGAR_MESSAGE_KIND_LENGTH,
+  MAX_HANGAR_CAPACITY_CHARS,
+  MAX_HANGAR_MESSAGE_BODY_CHARS,
+  MAX_HANGAR_BLOCKED_REASON_LENGTH,
+  MAX_HANGAR_USAGE_ENTRIES,
+  MAX_HANGAR_AWAITING_REVIEW_LISTED,
+  HANGAR_WAIT_KINDS,
+  normalizeHangarSessionMetadata,
+  checkHangarTransition,
+  requestSession,
+  claimSession,
+  updateSession,
+  requeueSession,
+  setHangarSessionOutcome,
+  getSessionTakingOutcome,
+  listSessions,
+  getSessionsByIds,
+  recordCheckIn,
+  getHangarStatus,
+  classifyHangarStatus,
+  parseHangarCapacity,
+  classifyQueuedWait,
+  explainQueuedSessions,
+  appendHangarMessage,
+  readHangarMessages,
+  assertNoReservedHangarEdges,
+  type HangarFlavor,
+  type HangarSessionState,
+  type HangarOutcome,
+  type HangarSession,
+  type SetHangarSessionOutcomeInput,
+  type SetHangarSessionOutcomeResult,
+  type NormalizeHangarSessionOptions,
+  type RequestSessionInput,
+  type RequestSessionResult,
+  type ClaimSessionInput,
+  type ClaimedSession,
+  type UpdateSessionInput,
+  type RequeueSessionInput,
+  type SessionWriteResult,
+  type ListSessionsOptions,
+  type ListSessionsResult,
+  type RecordCheckInInput,
+  type HangarLiveness,
+  type HangarStatus,
+  type HangarCapacity,
+  type HangarWaitKind,
+  type HangarWaitReason,
+  type HangarAwaitingReviewSession,
+  type HangarWaiting,
+  type HangarCheckInSnapshot,
+  type QueuedWaitContext,
+  type ExplainQueuedSessionsOptions,
+  type HangarMessage,
+  type AppendHangarMessageInput,
+  type ReadHangarMessagesInput,
+  type ReadHangarMessagesResult,
+} from "./hangar.js";
+
+// The laptop relay (laptop-relay change): the allowlist of commands the
+// relay may run, and the relay_actions queue — payload schemas, enqueue,
+// claim with reclaim, report, check-ins and status. See relay.ts's header.
+export {
+  RELAY_ISSUE_ID_PATTERN,
+  MAX_RELAY_ISSUE_ID_LENGTH,
+  MAX_RELAY_BD_TEXT_LENGTH,
+  MAX_RELAY_HERDR_TEXT_LENGTH,
+  MAX_RELAY_HERDR_PAYLOAD_TEXT_LENGTH,
+  RELAY_PROVENANCE_LINE,
+  RELAY_PROVENANCE_SEPARATOR,
+  RELAY_HERDR_TRUNCATED_SUFFIX,
+  fitRelayHerdrText,
+  withRelayProvenance,
+  isRelayIssueId,
+  isRelayText,
+  isRelayPane,
+  isAllowedBdArgs,
+  isAllowedHerdrArgs,
+} from "./relay-allowlist.js";
+export {
+  RELAY_ACTION_KINDS,
+  RELAY_ACTION_STATES,
+  RELAY_RECLAIM_AFTER_S,
+  RELAY_MAX_AGE_S,
+  MAX_RELAY_CLAIM_PROJECTS,
+  RELAY_CHECK_IN_INTERVAL_S,
+  MAX_RELAY_WAIT_S,
+  MAX_RELAY_ATTEMPTS,
+  MAX_RELAY_CLAIM_CANDIDATES,
+  MAX_RELAY_NAME_LENGTH,
+  MAX_RELAY_FIELD_LENGTH,
+  MAX_RELAY_CWD_LENGTH,
+  MAX_RELAY_ERROR_LENGTH,
+  MAX_RELAY_REQUEUE_REASON_LENGTH,
+  MAX_RELAY_RESULT_CHARS,
+  RELAY_PAYLOAD_SCHEMAS,
+  reviewDecisionPayloadSchema,
+  herdrPromptPayloadSchema,
+  beadsReingestPayloadSchema,
+  parseRelayPayload,
+  getRelayAction,
+  listRelayActionsForOrigins,
+  MAX_RELAY_ORIGIN_IDS,
+  RELAY_ORIGIN_RECENT_S,
+  findOpenRelayAction,
+  enqueueRelayAction,
+  claimRelayAction,
+  requeueRelayAction,
+  reportRelayAction,
+  recordRelayCheckIn,
+  classifyRelayStatus,
+  getRelayStatus,
+  type RelayActionKind,
+  type RelayActionState,
+  type ReviewDecisionPayload,
+  type HerdrPromptPayload,
+  type BeadsReingestPayload,
+  type RelayPayloads,
+  type RelayAction,
+  type ClaimedRelayAction,
+  type FindOpenRelayActionInput,
+  type ListRelayActionsForOriginsInput,
+  type EnqueueRelayActionInput,
+  type EnqueueRelayActionResult,
+  type ClaimRelayActionInput,
+  type RequeueRelayActionInput,
+  type ReportRelayActionInput,
+  type ReportRelayActionResult,
+  type RecordRelayCheckInInput,
+  type RelayLiveness,
+  type RelayStatus,
+} from "./relay.js";

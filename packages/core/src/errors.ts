@@ -395,7 +395,7 @@ export class InvalidLookupIdError extends KnowledgeStoreError {
 export class LookupFailedError extends KnowledgeStoreError {
   constructor(
     message: string,
-    readonly operation: "getNodes" | "getNeighbors" | "getNodeHistory" | "listNodes" | "getWorkItemReadiness" | "patchWorkItem" | "resolveDefaultViews" | "getSubtree" | "getTimeline" | "getNodesByExternalId" | "getWorkBoard" | "listBeadsProjects" | "getBoardItem" | "getRegisteredBeadsProject" | "listPendingReviews" | "listInbox" | "decideInboxItem",
+    readonly operation: "getNodes" | "getNeighbors" | "getNodeHistory" | "listNodes" | "getWorkItemReadiness" | "patchWorkItem" | "resolveDefaultViews" | "getSubtree" | "getTimeline" | "getNodesByExternalId" | "getWorkBoard" | "getRoadmap" | "listBeadsProjects" | "getBoardItem" | "getRegisteredBeadsProject" | "listPendingReviews" | "listInbox" | "decideInboxItem" | "findNodes" | "requestInboxItem",
     options?: ErrorOptions,
   ) {
     super(message, options);
@@ -482,6 +482,16 @@ export class InvalidWorkItemError extends KnowledgeStoreError {
   }
 }
 
+/** A checkout path offered for registration failed a check (beads-project-registration); `reason` says which. */
+export class InvalidCheckoutPathError extends KnowledgeStoreError {
+  constructor(
+    readonly path: string,
+    readonly reason: string,
+  ) {
+    super(`invalid checkout path ${JSON.stringify(path)}: ${reason}`);
+  }
+}
+
 /**
  * A beads load would take over something another project owns
  * (live-beads-board design.md decision 3): an item already stored under a
@@ -526,22 +536,24 @@ export class NotAWorkItemError extends KnowledgeStoreError {
 // --- Event time (timeline-view change) --------------------------------------
 
 /**
- * A node's `occurred_at` is neither absent, null, nor a value that parses
- * as an instant (knowledge-store spec, "Nodes may carry a validated event
- * time"): a number, an object, an empty or unparseable string, an invalid
- * `Date`, or an instant outside the years the fixed-width canonical form
- * covers. The key is the contract's one field, so the message names it
- * itself (`OCCURRED_AT_KEY` in event-time.ts). `item` is however the
- * writer labels the item — the MCP write tool passes its batch index and
- * key — so a writer knows which item to fix.
+ * An instant-valued metadata key is neither absent, null, nor a value that
+ * parses as an instant (knowledge-store spec, "Nodes may carry a validated
+ * event time"; work-items spec, "Work items may carry planning dates"): a
+ * number, an object, an empty or unparseable string, a zone-less
+ * date-time, an invalid `Date`, or an instant outside the years the
+ * fixed-width canonical form covers. `field` is the key — `occurred_at`
+ * on any node, `due_at` or `started_at` on a work item — and the message
+ * names it. `item` is however the writer labels the item — the MCP write
+ * tool passes its batch index and key — so a writer knows which item to fix.
  */
 export class InvalidEventTimeError extends KnowledgeStoreError {
   constructor(
     readonly item: string | null,
     readonly value: unknown,
     reason: string,
+    readonly field: string = "occurred_at",
   ) {
-    super(`invalid event time${item === null ? "" : ` ${item}`}: occurred_at (got ${JSON.stringify(value)}) ${reason}`);
+    super(`invalid event time${item === null ? "" : ` ${item}`}: ${field} (got ${JSON.stringify(value)}) ${reason}`);
   }
 }
 
@@ -601,11 +613,15 @@ export class InboxCardChangedError extends KnowledgeStoreError {
   constructor(
     readonly nodeId: string,
     readonly option: string | null,
+    /** Set when `nodeId` was merged away: the canonical node the decision would otherwise have landed on. */
+    readonly mergedInto: string | null = null,
   ) {
     super(
-      option === null
-        ? `inbox item ${nodeId} changed since it was opened and now asks to choose an option`
-        : `inbox item ${nodeId} does not offer option ${JSON.stringify(option)}; its card was rewritten after it was opened`,
+      mergedInto !== null
+        ? `inbox item ${nodeId} was merged into ${mergedInto}; reload and decide the item you mean`
+        : option === null
+          ? `inbox item ${nodeId} changed since it was opened and now asks to choose an option`
+          : `inbox item ${nodeId} does not offer option ${JSON.stringify(option)}; its card was rewritten after it was opened`,
     );
   }
 }
@@ -617,6 +633,295 @@ export class NotAnInboxItemError extends KnowledgeStoreError {
     readonly nodeType: string,
   ) {
     super(`node ${nodeId} is not an inbox item: its node_type is ${JSON.stringify(nodeType)}, not "inbox_item"`);
+  }
+}
+
+/**
+ * An accept or a send-back on an inbox item whose hangar session has ended
+ * (stopped, failed, merged away, or gone): nobody reads that session's
+ * messages, and the decision must not quietly become a local execution on
+ * this host (hangar-queue, security review). Nothing was written. Dismiss,
+ * release, and hand-off still work.
+ */
+export class InboxItemSessionEndedError extends KnowledgeStoreError {
+  constructor(
+    readonly nodeId: string,
+    readonly sessionId: string,
+  ) {
+    super(`inbox item ${nodeId} was filed by hangar session ${sessionId}, which has ended, so an accept or a send-back would reach nobody`);
+  }
+}
+
+/**
+ * A session-bound token tried to complete, or re-send, an inbox item another
+ * session (or no session: a local pane's or a person's) filed (hangar-queue
+ * decision 9). Nothing was written.
+ */
+export class InboxItemNotThisSessionError extends KnowledgeStoreError {
+  constructor(
+    readonly nodeId: string,
+    readonly sessionId: string,
+    readonly attempted: "complete" | "re-send" = "complete",
+  ) {
+    super(`inbox item ${nodeId} was not filed by hangar session ${sessionId}, so its token cannot ${attempted} it`);
+  }
+}
+
+// --- Client tokens -----------------------------------------------------
+
+/** A client name is not a short identifier (client-tokens.ts, `CLIENT_NAME_PATTERN`). */
+export class InvalidClientNameError extends KnowledgeStoreError {
+  constructor(readonly client: string) {
+    super(
+      `invalid client name ${JSON.stringify(client)}: it must start with a letter or digit and hold at most 64 letters, digits, ".", "_", or "-"`,
+    );
+  }
+}
+
+/** A host-minted token named a client in the `session-` namespace, which only a hangar claim mints (client-tokens.ts). */
+export class ReservedClientNameError extends KnowledgeStoreError {
+  constructor(readonly client: string) {
+    super(`client name ${JSON.stringify(client)} is reserved: names starting with "session-" are minted only by a hangar claim, for that session; choose another name`);
+  }
+}
+
+/** A token was asked for a client that already holds a live one. */
+export class ClientTokenExistsError extends KnowledgeStoreError {
+  constructor(readonly client: string) {
+    super(
+      `client ${JSON.stringify(client)} already has a live token; revoke it first with \`pnpm -s client-token revoke ${client}\``,
+    );
+  }
+}
+
+/** A revoke named a client with no live token. */
+export class ClientTokenNotFoundError extends KnowledgeStoreError {
+  constructor(readonly client: string) {
+    super(`client ${JSON.stringify(client)} has no live token`);
+  }
+}
+
+// --- Hangar sessions (hangar-queue change) -----------------------------
+
+/** A `hangar_session`'s metadata, or an argument to a hangar call, breaks the contract (hangar.ts). */
+export class InvalidHangarSessionError extends KnowledgeStoreError {
+  constructor(
+    readonly field: string,
+    readonly value: unknown,
+    reason: string,
+    readonly itemLabel?: string,
+  ) {
+    super(`invalid hangar session${itemLabel === undefined ? "" : ` ${itemLabel}`}: ${field} (got ${JSON.stringify(value)}) ${reason}`);
+  }
+}
+
+/** A hangar call named a node that is not a hangar session, or none at all. */
+export class HangarSessionNotFoundError extends KnowledgeStoreError {
+  constructor(readonly sessionId: string) {
+    super(`hangar session ${sessionId} does not exist`);
+  }
+}
+
+/** A session state change outside the state machine (hangar.ts `checkHangarTransition`); nothing was written. */
+export class HangarTransitionError extends KnowledgeStoreError {
+  constructor(
+    readonly from: string,
+    readonly to: string,
+  ) {
+    super(`hangar session cannot move from ${JSON.stringify(from)} to ${JSON.stringify(to)}`);
+  }
+}
+
+/** A hangar tried to change a session another hangar claimed, or none did. */
+export class HangarSessionNotClaimedByError extends KnowledgeStoreError {
+  constructor(
+    readonly sessionId: string,
+    readonly hangar: string,
+    readonly claimedBy: string | null,
+  ) {
+    super(
+      claimedBy === null
+        ? `hangar session ${sessionId} is not claimed, so ${JSON.stringify(hangar)} cannot change it`
+        : `hangar session ${sessionId} is claimed by ${JSON.stringify(claimedBy)}, not ${JSON.stringify(hangar)}`,
+    );
+  }
+}
+
+/**
+ * A person's outcome (hangar.ts `setHangarSessionOutcome`) that the session
+ * cannot take: it has not ended (`state`), or hangar has already released it
+ * (`released`: an outcome is set and its disk is gone, so the decision was
+ * acted on). Nothing was written.
+ */
+export class HangarOutcomeRefusedError extends KnowledgeStoreError {
+  constructor(
+    readonly sessionId: string,
+    readonly kind: "state" | "released",
+    readonly detail: string,
+  ) {
+    super(
+      kind === "state"
+        ? `hangar session ${sessionId} is ${detail}; only a stopped or failed session can be accepted or tabled`
+        : `hangar session ${sessionId} is already released (its outcome is ${detail} and hangar has deleted its disk), so its outcome can no longer change`,
+    );
+  }
+}
+
+/**
+ * A hangar `PATCH` (hangar.ts `updateSession`) an ended session cannot take
+ * (`kind`): a non-null `container`, `host`, or `disk_path` on an ended
+ * session (`value`: an ended session's placement only clears, so a released
+ * one is never un-released); a change to a released one other than clearing
+ * (`released`); or clearing `disk_path`, the release acknowledgement,
+ * before a person has set an outcome (`no_outcome`). Nothing was written.
+ */
+export class HangarEndedSessionChangeError extends KnowledgeStoreError {
+  constructor(
+    readonly sessionId: string,
+    readonly kind: "value" | "released" | "no_outcome",
+    readonly field: string,
+  ) {
+    super(
+      kind === "value"
+        ? `hangar session ${sessionId} has ended, so ${field} can only be cleared (null), not set`
+        : kind === "released"
+          ? `hangar session ${sessionId} is released (a person set its outcome and hangar holds nothing for it), so ${field} can no longer change`
+          : `hangar session ${sessionId} has no outcome yet, so its disk_path cannot be cleared: acknowledge a release only after a person has accepted or tabled the session`,
+    );
+  }
+}
+
+/**
+ * A generic inbox writer (brain_write, `requestInboxItem`) was given an
+ * item only `requestHangarOutcome` writes: a key under source system
+ * `inbox` starting `hangar-outcome:`, or one whose stored item carries an
+ * outcome request binding; or `requestHangarOutcome` found its key held by
+ * an item not bound to the same session. A click on an outcome request
+ * deletes a session's disk, so its card is the server's alone. Nothing was
+ * written.
+ */
+export class ReservedInboxItemError extends KnowledgeStoreError {
+  constructor(
+    readonly itemLabel: string,
+    reason: string,
+  ) {
+    super(`inbox item ${itemLabel} is reserved: ${reason}`);
+  }
+}
+
+/**
+ * A generic writer (brain_write) was given a node only the hangar paths
+ * write: node_type `hangar_session`, or anything under source system
+ * `hangar`. Nothing was written.
+ */
+export class ReservedHangarNodeError extends KnowledgeStoreError {
+  constructor(readonly itemLabel: string) {
+    super(`node ${itemLabel} is reserved for the hangar queue (node_type "hangar_session" and source_system "hangar" are written only by it)`);
+  }
+}
+
+/**
+ * `mergeNodes` was asked to merge a hangar session (node_type
+ * `hangar_session` or source system `hangar`) away or into something, or to
+ * merge something into one. A session's identity is its token's binding and
+ * its inbox items' `session`; a merge would silently move or orphan both.
+ * Nothing was written.
+ */
+export class HangarSessionMergeError extends KnowledgeStoreError {
+  constructor(
+    readonly loserId: string,
+    readonly survivorId: string,
+    readonly sessionNodeId: string,
+  ) {
+    super(`cannot merge node ${loserId} into ${survivorId}: node ${sessionNodeId} is a hangar session, which is never merged`);
+  }
+}
+
+/**
+ * A merge (brain_merge) would move a hangar outcome request: an `inbox_item`
+ * carrying a `hangar_outcome` binding, or any node at an `inbox` key starting
+ * `hangar-outcome:`. Folding one into another, or another into it, would let
+ * the person's decision on one card land on the other — and an outcome
+ * request's accept deletes a session's disk. Nothing was merged.
+ */
+export class HangarOutcomeMergeError extends KnowledgeStoreError {
+  constructor(
+    readonly loserId: string,
+    readonly survivorId: string,
+    readonly outcomeNodeId: string,
+  ) {
+    super(`cannot merge node ${loserId} into ${survivorId}: node ${outcomeNodeId} is a hangar outcome request, which is never merged`);
+  }
+}
+
+/**
+ * A generic edge writer (brain_link) was given an edge only the hangar paths
+ * write: one under source system `hangar`, or one whose source is a hangar
+ * session (its `run_by` link is written when the session is requested).
+ * Nothing was written.
+ */
+export class ReservedHangarEdgeError extends KnowledgeStoreError {
+  constructor(readonly itemLabel: string, reason: string) {
+    super(`edge ${itemLabel} is reserved for the hangar queue: ${reason}`);
+  }
+}
+
+// --- Relay actions (laptop-relay change) ---------------------------------
+
+/** A relay action's kind or payload, or an argument to a relay call, breaks the contract (relay.ts); nothing was written. */
+export class InvalidRelayActionError extends KnowledgeStoreError {
+  constructor(
+    readonly field: string,
+    readonly value: unknown,
+    reason: string,
+  ) {
+    super(`invalid relay action: ${field} (got ${preview(value)}) ${reason}`);
+  }
+}
+
+function preview(value: unknown): string {
+  const json = JSON.stringify(value) ?? String(value);
+  return json.length > 80 ? `${json.slice(0, 80)}…` : json;
+}
+
+/**
+ * An action on the same target (kind, project, issue) is still queued or
+ * claimed, so a second one is refused; `openActionId` names it. Nothing
+ * was written.
+ */
+export class RelayActionPendingError extends KnowledgeStoreError {
+  constructor(
+    readonly kind: string,
+    readonly projectKey: string,
+    readonly issueId: string | null,
+    readonly openActionId: number,
+  ) {
+    super(
+      `a ${kind} for ${projectKey}${issueId === null ? "" : `/${issueId}`} is already pending as relay action ${openActionId}; wait for it to finish`,
+    );
+  }
+}
+
+/** A relay call named an action id that does not exist. */
+export class RelayActionNotFoundError extends KnowledgeStoreError {
+  constructor(readonly actionId: string) {
+    super(`relay action ${actionId} does not exist`);
+  }
+}
+
+/** A relay tried to report or requeue an action it does not hold: another relay claimed it, it is queued, or it is finished. */
+export class RelayActionNotClaimedByError extends KnowledgeStoreError {
+  constructor(
+    readonly actionId: string,
+    readonly relay: string,
+    readonly state: string,
+    readonly claimedBy: string | null,
+  ) {
+    super(
+      state === "claimed" && claimedBy !== null
+        ? `relay action ${actionId} is claimed by ${JSON.stringify(claimedBy)}, not ${JSON.stringify(relay)}`
+        : `relay action ${actionId} is ${state}, so ${JSON.stringify(relay)} cannot change it`,
+    );
   }
 }
 

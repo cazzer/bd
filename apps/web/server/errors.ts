@@ -23,7 +23,7 @@
 // own stderr via `console.error` below, for whoever is running this
 // locally to read — never sent to the client.
 
-import { InboxCardChangedError, InboxDecisionConflictError, InvalidInboxItemError, NotAnInboxItemError } from "@breakdown/core";
+import { BeadsProjectConflictError, InvalidCheckoutPathError, InvalidWorkItemError, HangarOutcomeRefusedError, HangarSessionNotFoundError, ReservedInboxItemError, HostBinaryUnavailableError, InboxCardChangedError, InboxDecisionConflictError, InboxItemNotThisSessionError, InboxItemSessionEndedError, InvalidHangarSessionError, InvalidInboxItemError, NotAnInboxItemError, type HostBinary } from "@breakdown/core";
 import {
   asPgError,
   ContentTooLargeError,
@@ -83,6 +83,20 @@ function isForeignKeyViolation(err: EdgeUpsertFailedError): boolean {
  * `.message` (already safe — see the module header) plus a plain-language
  * hint. Deliberately never reads or forwards `err.cause`.
  */
+/** For a decision on a merged-away inbox id: the person's words (the core message's ids are for logs). */
+export const INBOX_ITEM_MERGED_MESSAGE = "This item was merged into another; reload and decide the item you mean.";
+
+/** What the person sees when an accept or send-back is refused on an item whose hangar session has ended. */
+export const INBOX_SESSION_ENDED_MESSAGE = "The hangar session that filed this has ended. Hand it off to a local session or dismiss it.";
+
+/** What the person sees when hangar has already released a session whose outcome they tried to set or change. */
+export const HANGAR_SESSION_RELEASED_MESSAGE = "This session is already released: hangar has removed its disk, so the outcome can't change.";
+
+/** What the person sees when a session that has not ended is accepted or tabled; `state` is its current state. */
+export function hangarSessionNotEndedMessage(state: string): string {
+  return `Only a stopped or failed session can be accepted or tabled (this one is ${state}).`;
+}
+
 function actionable(code: TRPCErrorCode, err: KnowledgeStoreError, hint: string): TRPCError {
   return new TRPCError({ code, message: `${err.message} ${hint}` });
 }
@@ -148,6 +162,7 @@ export function mapCoreError(procedureName: string, err: unknown): TRPCError {
     return actionable("BAD_REQUEST", err, "Fix that field and retry.");
   }
   if (err instanceof InboxCardChangedError) {
+    if (err.mergedInto !== null) return new TRPCError({ code: "CONFLICT", message: INBOX_ITEM_MERGED_MESSAGE });
     return actionable("CONFLICT", err, "Read the current card and decide again.");
   }
   if (err instanceof InboxDecisionConflictError) {
@@ -155,6 +170,26 @@ export function mapCoreError(procedureName: string, err: unknown): TRPCError {
   }
   if (err instanceof NotAnInboxItemError) {
     return actionable("BAD_REQUEST", err, "Only inbox items take an inbox decision.");
+  }
+  if (err instanceof InboxItemSessionEndedError) {
+    // Worded for the person at the card; the core message (ids) is for logs.
+    return new TRPCError({ code: "CONFLICT", message: INBOX_SESSION_ENDED_MESSAGE });
+  }
+  if (err instanceof HangarOutcomeRefusedError) {
+    // Worded for the person on the board row or the card; the core message (ids) is for logs.
+    return new TRPCError({ code: "CONFLICT", message: err.kind === "state" ? hangarSessionNotEndedMessage(err.detail) : HANGAR_SESSION_RELEASED_MESSAGE });
+  }
+  if (err instanceof ReservedInboxItemError) {
+    return actionable("FORBIDDEN", err, "Outcome requests are filed only through brain_hangar_outcome_request; use a different key.");
+  }
+  if (err instanceof HangarSessionNotFoundError) {
+    return actionable("NOT_FOUND", err, "Reload the board; the session is gone.");
+  }
+  if (err instanceof InvalidHangarSessionError) {
+    return actionable("BAD_REQUEST", err, "Fix that field and retry.");
+  }
+  if (err instanceof InboxItemNotThisSessionError) {
+    return actionable("FORBIDDEN", err, "A session token completes or re-sends only the items its own session filed.");
   }
   if (err instanceof NodeNotFoundError) {
     return actionable("NOT_FOUND", err, "Use search to find a valid node id, or getNodes to verify one you already have.");
@@ -186,7 +221,7 @@ export function mapCoreError(procedureName: string, err: unknown): TRPCError {
   // this is reached only for what the schema cannot see, e.g. a cursor
   // that is well-formed text but not a keyset position core issued. ---
   if (err instanceof InvalidListOptionError) {
-    return actionable("BAD_REQUEST", err, "Fix that option and retry: predicates are { key, op: \"equals\", value } or { key, op: \"oneOf\", values }, values are scalars, cursor is a nextCursor from a previous list response.");
+    return actionable("BAD_REQUEST", err, "Fix that option and retry: predicates are { key, op: \"equals\", value }, { key, op: \"oneOf\", values }, or { key, op: \"contains\", value }, values are scalars, cursor is a nextCursor from a previous list response, and a find option (text, limit, offset, nodeTypes, projects) stays within its bound.");
   }
 
   // --- Views (node-views). No web procedure writes a view today (MCP
@@ -203,7 +238,18 @@ export function mapCoreError(procedureName: string, err: unknown): TRPCError {
   // through core's normalizeOccurredAt before anything is prepared, so
   // this is the mapping a bad time typed into the web app reaches. ---
   if (err instanceof InvalidEventTimeError) {
-    return actionable("BAD_REQUEST", err, "Fix occurred_at on the named item and retry; nothing from this call was persisted. It is an ISO-8601 timestamp carrying a zone (Z or ±HH:MM) or a date alone (YYYY-MM-DD, read as UTC), stored canonically as UTC with milliseconds (2026-03-04T08:00:00.000Z), or null to remove it.");
+    return actionable("BAD_REQUEST", err, `Fix ${err.field} on the named item and retry; nothing from this call was persisted. It is an ISO-8601 timestamp carrying a zone (Z or ±HH:MM) or a date alone (YYYY-MM-DD, read as UTC), stored canonically as UTC with milliseconds (2026-03-04T08:00:00.000Z), or null to remove it.`);
+  }
+
+  // --- Project registration (register-beads-project). ---
+  if (err instanceof BeadsProjectConflictError) {
+    return actionable("CONFLICT", err, "A registration never moves a project; register the path it already has, or use another key.");
+  }
+  if (err instanceof InvalidCheckoutPathError) {
+    return actionable("BAD_REQUEST", err, "Give the checkout's real absolute path; nothing was written.");
+  }
+  if (err instanceof InvalidWorkItemError) {
+    return actionable("BAD_REQUEST", err, "Fix that field and retry; nothing was written.");
   }
 
   // --- Attribution plumbing (should not surface in practice — every write
@@ -230,4 +276,13 @@ export function mapCoreError(procedureName: string, err: unknown): TRPCError {
     code: "INTERNAL_SERVER_ERROR",
     message: `${procedureName} failed unexpectedly. This is a server-side problem, not something in your input to fix. You may retry.`,
   });
+}
+
+/**
+ * Refuses a procedure that needs `binary` when the server started without
+ * it on PATH (context.ts `missingBinaries`; tailnet-hosting decision 8), with
+ * HostBinaryUnavailableError's message, before anything else is looked up.
+ */
+export function refuseMissingBinary(missing: readonly HostBinary[] | undefined, binary: HostBinary): void {
+  if (missing?.includes(binary)) throw new TRPCError({ code: "PRECONDITION_FAILED", message: new HostBinaryUnavailableError(binary).message });
 }

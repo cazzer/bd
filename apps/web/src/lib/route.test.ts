@@ -9,22 +9,26 @@
 // parameters and nothing else).
 
 import { describe, expect, it } from "vitest";
-import { BOARD_VIEW_PATH, CODE_VIEW_PATH, FEED_VIEW_PATH, formatRoute, GRAPH_VIEW_PATH, graphRouteFromSearch, parseRoute, TIMELINE_VIEW_PATH, type BoardRoute, type CodeRoute, type FeedRoute, type GraphRoute, type Route, type TimelineRoute } from "./route.js";
+import { BOARD_VIEW_PATH, CODE_VIEW_PATH, FEED_VIEW_PATH, formatRoute, GRAPH_VIEW_PATH, graphRouteFromSearch, parseRoute, withProjects, type InboxRoute, ROADMAP_VIEW_PATH, SEARCH_VIEW_PATH, TIMELINE_VIEW_PATH, type BoardRoute, type CodeRoute, type FeedRoute, type GraphRoute, type RoadmapRoute, type Route, type SearchRoute, type TimelineRoute } from "./route.js";
 
 function graph(partial: Partial<Omit<GraphRoute, "view">> = {}): GraphRoute {
-  return { view: "graph", q: null, types: [], node: null, ...partial };
+  return { view: "graph", q: null, types: [], node: null, projects: [], ...partial };
 }
 
-function feed(viewId: string | null = null): FeedRoute {
-  return { view: "feed", viewId };
+function feed(viewId: string | null = null, projects: string[] = []): FeedRoute {
+  return { view: "feed", viewId, projects };
 }
 
-function code(viewId: string | null = null, node: string | null = null): CodeRoute {
-  return { view: "code", viewId, node };
+function code(viewId: string | null = null, node: string | null = null, projects: string[] = []): CodeRoute {
+  return { view: "code", viewId, node, projects };
 }
 
-function timeline(viewId: string | null = null, node: string | null = null, types: string[] = []): TimelineRoute {
-  return { view: "timeline", viewId, node, types };
+function timeline(viewId: string | null = null, node: string | null = null, types: string[] = [], projects: string[] = []): TimelineRoute {
+  return { view: "timeline", viewId, node, types, projects };
+}
+
+function search(partial: Partial<Omit<SearchRoute, "view">> = {}): SearchRoute {
+  return { view: "search", q: null, types: [], projects: [], reviewsOnly: false, ...partial };
 }
 
 function board(viewId: string | null = null, projects: string[] = [], item: string | null = null): BoardRoute {
@@ -426,5 +430,140 @@ describe("board route", () => {
     for (const r of [board(null, [], "bd-1"), board("v1", ["tides"], "tides-r1"), board(null, ["a"], "x y&z=#?")]) {
       expect(roundTrip(r)).toEqual(r);
     }
+  });
+});
+
+describe("roadmap route (roadmap-milestones)", () => {
+  function roadmap(projects: string[] = [], item: string | null = null): RoadmapRoute {
+    return { view: "roadmap", projects, item };
+  }
+
+  it("parses /roadmap with its projects in order and its item", () => {
+    expect(ROADMAP_VIEW_PATH).toBe("/roadmap");
+    expect(parseRoute("/roadmap", "?project=skyos")).toEqual(roadmap(["skyos"]));
+    expect(parseRoute("/roadmap/", "?project=tides&project=bd&item=tides-r1")).toEqual(roadmap(["tides", "bd"], "tides-r1"));
+    expect(parseRoute("/roadmap", "")).toEqual(roadmap());
+  });
+
+  it("degrades malformed parameters the board's way and ignores the board's view", () => {
+    expect(parseRoute("/roadmap", "?view=v1&project=&project=%20a%20&project=a&item=%20&q=x")).toEqual(roadmap(["a"]));
+    expect(parseRoute("/roadmap/x", "")).toBeNull();
+  });
+
+  it("formats each project in order, then item, and omits absent ones", () => {
+    expect(formatRoute(roadmap())).toBe("/roadmap");
+    expect(formatRoute(roadmap(["b", "a"]))).toBe("/roadmap?project=b&project=a");
+    expect(formatRoute(roadmap([], "bd-1"))).toBe("/roadmap?item=bd-1");
+  });
+
+  it("round-trips", () => {
+    for (const r of [roadmap(), roadmap(["skyos"]), roadmap(["tides", "sky.os"], "x y&z=#?")]) {
+      expect(roundTrip(r)).toEqual(r);
+    }
+  });
+});
+
+describe("search route (search-results-view)", () => {
+  it("parses /search with its text, types, projects, and reviews-only flag", () => {
+    expect(parseRoute("/search", "?q=island%20cuts&type=work_item&type=gh-pr&project=collective&project=bd&review=1")).toEqual(
+      search({ q: "island cuts", types: ["work_item", "gh-pr"], projects: ["collective", "bd"], reviewsOnly: true }),
+    );
+    expect(parseRoute("/search", "")).toEqual(search());
+    expect(SEARCH_VIEW_PATH).toBe("/search");
+  });
+
+  it("accepts one trailing slash, and /search/x is unknown", () => {
+    expect(parseRoute("/search/", "?q=cuts")).toEqual(search({ q: "cuts" }));
+    expect(parseRoute("/search/x", "?q=cuts")).toBeNull();
+  });
+
+  it("trims q, drops empty types and projects, and collapses duplicates to their first occurrence", () => {
+    expect(parseRoute("/search", "?q=%20%20cuts%20&type=&type=%20a%20&type=a&type=b&project=%20&project=p&project=%20p&project=q")).toEqual(
+      search({ q: "cuts", types: ["a", "b"], projects: ["p", "q"] }),
+    );
+    expect(parseRoute("/search", "?q=%20%20")).toEqual(search());
+  });
+
+  it("reads reviews only as true for review=1 alone", () => {
+    expect(parseRoute("/search", "?review=1")).toEqual(search({ reviewsOnly: true }));
+    for (const value of ["0", "true", "", "yes", "11"]) {
+      expect(parseRoute("/search", `?review=${value}`)).toEqual(search());
+    }
+  });
+
+  it("formats with a fixed parameter order: q, each type, each project, then review", () => {
+    expect(formatRoute(search({ reviewsOnly: true, projects: ["p"], types: ["b", "a"], q: "x y" }))).toBe("/search?q=x+y&type=b&type=a&project=p&review=1");
+    expect(formatRoute(search())).toBe("/search");
+    expect(formatRoute(search({ projects: ["collective"] }))).toBe("/search?project=collective");
+    expect(formatRoute(search({ reviewsOnly: false, q: "cuts" }))).toBe("/search?q=cuts");
+  });
+
+  it("round-trips", () => {
+    for (const r of [
+      search(),
+      search({ q: "cuts" }),
+      search({ types: ["work_item", "gh-pr"] }),
+      search({ projects: ["collective", "bd"] }),
+      search({ reviewsOnly: true }),
+      search({ q: "x y&z=#?", types: ["a"], projects: ["p", "q"], reviewsOnly: true }),
+    ]) {
+      expect(roundTrip(r)).toEqual(r);
+    }
+  });
+
+  it("ignores unknown parameters", () => {
+    expect(parseRoute("/search", "?q=x&node=n&view=v1&item=i&zoom=1")).toEqual(search({ q: "x" }));
+  });
+});
+
+describe("project on every route (shared-nav-header)", () => {
+  const VIEW_ID = "0b8d1e4a-2f5c-4c6e-9a7b-1d2e3f4a5b6c";
+  const inbox = (partial: Partial<Omit<InboxRoute, "view">> = {}): InboxRoute => ({ view: "inbox", item: null, projects: [], ...partial });
+
+  const routes: Array<[string, Route]> = [
+    ["graph", graph({ q: "spec", types: ["doc"], node: "n1", projects: ["tides"] })],
+    ["feed", feed(VIEW_ID, ["tides"])],
+    ["feed with no view", feed(null, ["tides", "skyos"])],
+    ["code", code(VIEW_ID, "n1", ["tides"])],
+    ["timeline", timeline(VIEW_ID, "n1", ["doc"], ["tides"])],
+    ["inbox", inbox({ item: "i1", projects: ["tides"] })],
+    ["inbox with a source", inbox({ item: null, source: "gmail", projects: ["tides"] })],
+    ["board", board(VIEW_ID, ["tides"], "tides-r1")],
+    ["roadmap", { view: "roadmap", projects: ["tides"], item: "sky-1" }],
+    ["search", search({ q: "x", projects: ["tides"] })],
+  ];
+
+  for (const [name, route] of routes) {
+    it(`round-trips ${name} with projects`, () => {
+      expect(roundTrip(route)).toEqual(route);
+    });
+  }
+
+  it("appends project after a view's own parameters, so addresses without one are unchanged", () => {
+    expect(formatRoute(graph({ q: "x", node: "n1", projects: ["tides"] }))).toBe("/graph?q=x&node=n1&project=tides");
+    expect(formatRoute(feed(VIEW_ID, ["tides"]))).toBe(`/feed?view=${VIEW_ID}&project=tides`);
+    expect(formatRoute(feed(null, ["tides"]))).toBe("/feed?project=tides");
+    expect(formatRoute(timeline("v1", null, ["doc"], ["tides"]))).toBe("/timeline?view=v1&type=doc&project=tides");
+    expect(formatRoute(inbox({ item: "i1", source: "gmail", projects: ["a", "b"] }))).toBe("/inbox?item=i1&source=gmail&project=a&project=b");
+    expect(formatRoute(inbox())).toBe("/inbox");
+  });
+
+  it("collects project the board's way on every route: trimmed, empties dropped, duplicates collapsed", () => {
+    expect(parseRoute("/timeline", "?view=v1&project=%20tides%20&project=&project=tides&project=skyos")).toEqual(timeline("v1", null, [], ["tides", "skyos"]));
+    expect(parseRoute("/inbox", "?project=tides")).toEqual(inbox({ projects: ["tides"] }));
+  });
+
+  it("carries project through the unknown-path redirect", () => {
+    expect(parseRoute("/", "?project=tides")).toBeNull();
+    expect(graphRouteFromSearch("?q=x&project=tides")).toEqual(graph({ q: "x", projects: ["tides"] }));
+    expect(formatRoute(graphRouteFromSearch("?project=tides"))).toBe("/graph?project=tides");
+  });
+
+  it("withProjects replaces projects and nothing else", () => {
+    const route = timeline("v1", "n1", ["doc"], ["old"]);
+    const next = withProjects(route, ["tides"]);
+    expect(next).toEqual(timeline("v1", "n1", ["doc"], ["tides"]));
+    expect(route.projects).toEqual(["old"]);
+    expect(withProjects(board("v1", ["a"], "a-1"), [])).toEqual(board("v1", [], "a-1"));
   });
 });

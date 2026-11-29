@@ -1,10 +1,10 @@
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import type { Pool } from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createDb, createPool, type Database } from "./client.js";
 import { resolveDatabaseUrl } from "./env.js";
-import { edges, ingestRuns, nodeRevisions, nodes, resolvedNodes } from "./schema.js";
+import { clientTokens, edges, hangarCheckIns, hangarMessages, ingestRuns, nodeRevisions, nodes, relayActions, relayCheckIns, resolvedNodes } from "./schema.js";
 
 /**
  * Integration tests against the real Postgres instance (no mocking) —
@@ -800,6 +800,273 @@ describe("edges.blocks trigger: cycles that already exist through a merge", () =
     } finally {
       await db.delete(nodes).where(inArray(nodes.id, [b, c]));
       await db.delete(nodes).where(eq(nodes.id, a));
+    }
+  });
+});
+
+describe("client_tokens", () => {
+  /** Runs `fn` and returns the driver error it threw (drizzle wraps it as `.cause`). */
+  async function pgErrorOf(fn: () => Promise<unknown>): Promise<{ code?: string; constraint?: string }> {
+    try {
+      await fn();
+    } catch (err) {
+      return ((err as { cause?: unknown }).cause ?? err) as { code?: string; constraint?: string };
+    }
+    throw new Error("expected the statement to be refused");
+  }
+
+  function clientName(): string {
+    return `schema-test-${randomUUID()}`;
+  }
+
+  it("refuses a second live token for the same client", async () => {
+    const client = clientName();
+    try {
+      await db.insert(clientTokens).values({ client, tokenHash: randomBytes(32), scope: "human" });
+      const refused = await pgErrorOf(() => db.insert(clientTokens).values({ client, tokenHash: randomBytes(32), scope: "human" }));
+      expect(refused.code).toBe("23505");
+      expect(refused.constraint).toBe("client_tokens_live_client_idx");
+    } finally {
+      await db.delete(clientTokens).where(eq(clientTokens.client, client));
+    }
+  });
+
+  it("re-issues a client after its token is revoked, keeping the revoked row", async () => {
+    const client = clientName();
+    try {
+      await db.insert(clientTokens).values({ client, tokenHash: randomBytes(32), scope: "human" });
+      await db.update(clientTokens).set({ revokedAt: sql`now()` }).where(eq(clientTokens.client, client));
+      await db.insert(clientTokens).values({ client, tokenHash: randomBytes(32), scope: "human" });
+      const rows = await db.select().from(clientTokens).where(eq(clientTokens.client, client));
+      expect(rows).toHaveLength(2);
+      expect(rows.filter((r) => r.revokedAt === null)).toHaveLength(1);
+    } finally {
+      await db.delete(clientTokens).where(eq(clientTokens.client, client));
+    }
+  });
+
+  it("accepts a relay scope", async () => {
+    const client = clientName();
+    try {
+      await db.insert(clientTokens).values({ client, tokenHash: randomBytes(32), scope: "relay" });
+      const [row] = await db.select({ scope: clientTokens.scope }).from(clientTokens).where(eq(clientTokens.client, client));
+      expect(row?.scope).toBe("relay");
+    } finally {
+      await db.delete(clientTokens).where(eq(clientTokens.client, client));
+    }
+  });
+
+  it("accepts a hangar scope and refuses any other unknown one", async () => {
+    const client = clientName();
+    try {
+      await db.insert(clientTokens).values({ client, tokenHash: randomBytes(32), scope: "hangar" });
+      const [row] = await db.select({ scope: clientTokens.scope }).from(clientTokens).where(eq(clientTokens.client, client));
+      expect(row?.scope).toBe("hangar");
+      const admin = await pgErrorOf(() => db.execute(sql`INSERT INTO client_tokens (client, token_hash, scope) VALUES (${clientName()}, ${randomBytes(32)}, 'admin')`));
+      expect(admin.code).toBe("23514");
+      expect(admin.constraint).toBe("client_tokens_scope_check");
+    } finally {
+      await db.delete(clientTokens).where(eq(clientTokens.client, client));
+    }
+  });
+
+  it("binds a session only to an agent token", async () => {
+    const agent = clientName();
+    const sessionId = randomUUID();
+    try {
+      await db.insert(clientTokens).values({ client: agent, tokenHash: randomBytes(32), scope: "agent", sessionId });
+      const [row] = await db.select({ sessionId: clientTokens.sessionId }).from(clientTokens).where(eq(clientTokens.client, agent));
+      expect(row?.sessionId).toBe(sessionId);
+      for (const scope of ["human", "hangar"] as const) {
+        const refused = await pgErrorOf(() => db.insert(clientTokens).values({ client: clientName(), tokenHash: randomBytes(32), scope, sessionId }));
+        expect(refused.code, scope).toBe("23514");
+        expect(refused.constraint, scope).toBe("client_tokens_session_scope_check");
+      }
+    } finally {
+      await db.delete(clientTokens).where(eq(clientTokens.client, agent));
+    }
+  });
+
+  it("requires a scope of human or agent, with no default", async () => {
+    const client = clientName();
+    try {
+      const missing = await pgErrorOf(() => db.execute(sql`INSERT INTO client_tokens (client, token_hash) VALUES (${client}, ${randomBytes(32)})`));
+      expect(missing.code).toBe("23502");
+      const unknown = await pgErrorOf(() => db.execute(sql`INSERT INTO client_tokens (client, token_hash, scope) VALUES (${client}, ${randomBytes(32)}, 'admin')`));
+      expect(unknown.code).toBe("23514");
+      expect(unknown.constraint).toBe("client_tokens_scope_check");
+      await db.insert(clientTokens).values({ client, tokenHash: randomBytes(32), scope: "agent" });
+      const [row] = await db.select({ scope: clientTokens.scope }).from(clientTokens).where(eq(clientTokens.client, client));
+      expect(row?.scope).toBe("agent");
+    } finally {
+      await db.delete(clientTokens).where(eq(clientTokens.client, client));
+    }
+  });
+
+  it("refuses a duplicate token_hash, even across clients", async () => {
+    const a = clientName();
+    const b = clientName();
+    const hash = randomBytes(32);
+    try {
+      await db.insert(clientTokens).values({ client: a, tokenHash: hash, scope: "human" });
+      const refused = await pgErrorOf(() => db.insert(clientTokens).values({ client: b, tokenHash: hash, scope: "human" }));
+      expect(refused.code).toBe("23505");
+      expect(refused.constraint).toBe("client_tokens_token_hash_unique");
+    } finally {
+      await db.delete(clientTokens).where(inArray(clientTokens.client, [a, b]));
+    }
+  });
+
+  it("defaults id and created_at, and leaves last_used_at and revoked_at null", async () => {
+    const client = clientName();
+    const hash = randomBytes(32);
+    try {
+      const [row] = await db.insert(clientTokens).values({ client, tokenHash: hash, scope: "human" }).returning();
+      if (!row) throw new Error("insert returned no row");
+      expect(row.id).toMatch(/^[0-9a-f-]{36}$/);
+      expect(row.createdAt).toBeInstanceOf(Date);
+      expect(Math.abs(row.createdAt.getTime() - Date.now())).toBeLessThan(60_000);
+      expect(row.lastUsedAt).toBeNull();
+      expect(row.revokedAt).toBeNull();
+      expect(Buffer.compare(row.tokenHash, hash)).toBe(0);
+    } finally {
+      await db.delete(clientTokens).where(eq(clientTokens.client, client));
+    }
+  });
+});
+
+describe("hangar_check_ins", () => {
+  it("keeps one row per hangar: a second check-in upserts on the primary key", async () => {
+    const hangar = `test-schema-hangar-${randomUUID()}`;
+    try {
+      const [first] = await db.insert(hangarCheckIns).values({ hangar, version: "1.0.0" }).returning();
+      expect(first).toMatchObject({ hangar, version: "1.0.0", capacity: null, capacityAt: null, intervalS: 30 });
+      expect(first?.lastSeenAt).toBeInstanceOf(Date);
+
+      const duplicate = await db.insert(hangarCheckIns).values({ hangar }).catch((err: unknown) => ((err as { cause?: unknown }).cause ?? err) as { code?: string });
+      expect((duplicate as { code?: string }).code).toBe("23505");
+
+      await db
+        .insert(hangarCheckIns)
+        .values({ hangar, version: "1.1.0", capacity: { slots: 2 } })
+        .onConflictDoUpdate({ target: hangarCheckIns.hangar, set: { version: "1.1.0", capacity: { slots: 2 }, lastSeenAt: sql`now()` } });
+      const rows = await db.select().from(hangarCheckIns).where(eq(hangarCheckIns.hangar, hangar));
+      expect(rows).toHaveLength(1);
+      expect(rows[0]).toMatchObject({ version: "1.1.0", capacity: { slots: 2 } });
+    } finally {
+      await db.delete(hangarCheckIns).where(eq(hangarCheckIns.hangar, hangar));
+    }
+  });
+});
+
+describe("hangar_messages", () => {
+  it("assigns increasing ids and serves a session's cursor read through (session_id, id)", async () => {
+    const sessionId = randomUUID();
+    try {
+      const inserted = await db
+        .insert(hangarMessages)
+        .values([
+          { sessionId, kind: "test", body: { n: 1 } },
+          { sessionId, kind: "test", body: { n: 2 } },
+        ])
+        .returning({ id: hangarMessages.id, createdAt: hangarMessages.createdAt });
+      expect(inserted).toHaveLength(2);
+      expect(inserted[1]!.id).toBeGreaterThan(inserted[0]!.id);
+      expect(inserted[0]!.createdAt).toBeInstanceOf(Date);
+
+      const index = await db.execute<{ indexdef: string }>(sql`SELECT indexdef FROM pg_indexes WHERE tablename = 'hangar_messages' AND indexname = 'hangar_messages_session_id_id_idx'`);
+      expect(index.rows[0]?.indexdef).toMatch(/\(session_id, id\)/);
+    } finally {
+      await db.delete(hangarMessages).where(eq(hangarMessages.sessionId, sessionId));
+    }
+  });
+});
+
+describe("relay_actions", () => {
+  async function pgErrorOf(fn: () => Promise<unknown>): Promise<{ code?: string; constraint?: string }> {
+    try {
+      await fn();
+    } catch (err) {
+      return ((err as { cause?: unknown }).cause ?? err) as { code?: string; constraint?: string };
+    }
+    throw new Error("expected the statement to be refused");
+  }
+
+  /** A project key no live row uses, so the open-target index sees only this test's rows. */
+  function projectKey(): string {
+    return `test-schema-relay-${randomUUID().slice(0, 8)}`;
+  }
+
+  it("defaults a new action to queued with no attempts, and refuses an unknown kind or state", async () => {
+    const project = projectKey();
+    try {
+      const [row] = await db.insert(relayActions).values({ kind: "beads_reingest", payload: { project_key: project } }).returning();
+      expect(row).toMatchObject({ kind: "beads_reingest", state: "queued", attempts: 0, claimedBy: null, finishedAt: null });
+      expect(row?.createdAt).toBeInstanceOf(Date);
+
+      const kind = await pgErrorOf(() => db.execute(sql`INSERT INTO relay_actions (kind, payload) VALUES ('bd_delete', ${JSON.stringify({ project_key: project })}::jsonb)`));
+      expect(kind.code).toBe("23514");
+      expect(kind.constraint).toBe("relay_actions_kind_check");
+      const state = await pgErrorOf(() => db.execute(sql`INSERT INTO relay_actions (kind, payload, state) VALUES ('herdr_prompt', '{}'::jsonb, 'running')`));
+      expect(state.code).toBe("23514");
+      expect(state.constraint).toBe("relay_actions_state_check");
+    } finally {
+      await db.delete(relayActions).where(sql`${relayActions.payload}->>'project_key' = ${project}`);
+    }
+  });
+
+  it("refuses a second open action on the same target, and allows one once the first is done", async () => {
+    const project = projectKey();
+    const payload = { project_key: project, issue_id: "test-1" };
+    try {
+      const [first] = await db.insert(relayActions).values({ kind: "review_decision", payload }).returning({ id: relayActions.id });
+      const duplicate = await pgErrorOf(() => db.insert(relayActions).values({ kind: "review_decision", payload: { ...payload, decision: "changes" } }));
+      expect(duplicate.code).toBe("23505");
+      expect(duplicate.constraint).toBe("relay_actions_open_target_idx");
+
+      // A claimed action is still open.
+      await db.update(relayActions).set({ state: "claimed", claimedBy: "test", claimedAt: sql`now()` }).where(eq(relayActions.id, first!.id));
+      expect((await pgErrorOf(() => db.insert(relayActions).values({ kind: "review_decision", payload }))).code).toBe("23505");
+
+      // Another issue in the same project, and another kind on the same project, are other targets.
+      await db.insert(relayActions).values({ kind: "review_decision", payload: { ...payload, issue_id: "test-2" } });
+      await db.insert(relayActions).values({ kind: "beads_reingest", payload: { project_key: project } });
+
+      await db.update(relayActions).set({ state: "done", finishedAt: sql`now()` }).where(eq(relayActions.id, first!.id));
+      await db.insert(relayActions).values({ kind: "review_decision", payload });
+      const open = await db.select({ id: relayActions.id }).from(relayActions).where(and(sql`${relayActions.payload}->>'project_key' = ${project}`, sql`${relayActions.payload}->>'issue_id' = 'test-1'`));
+      expect(open).toHaveLength(2);
+    } finally {
+      await db.delete(relayActions).where(sql`${relayActions.payload}->>'project_key' = ${project}`);
+    }
+  });
+
+  it("never treats two herdr prompts as one target", async () => {
+    const pane = `test-pane-${randomUUID().slice(0, 8)}`;
+    try {
+      const payload = { pane, socket: "/tmp/herdr.sock", text: "hello" };
+      await db.insert(relayActions).values([
+        { kind: "herdr_prompt", payload },
+        { kind: "herdr_prompt", payload },
+      ]);
+      const rows = await db.select({ id: relayActions.id }).from(relayActions).where(sql`${relayActions.payload}->>'pane' = ${pane}`);
+      expect(rows).toHaveLength(2);
+    } finally {
+      await db.delete(relayActions).where(sql`${relayActions.payload}->>'pane' = ${pane}`);
+    }
+  });
+});
+
+describe("relay_check_ins", () => {
+  it("keeps one row per relay with a 30-second default interval", async () => {
+    const relay = `test-schema-relay-${randomUUID()}`;
+    try {
+      const [first] = await db.insert(relayCheckIns).values({ relay, version: "1.0.0" }).returning();
+      expect(first).toMatchObject({ relay, version: "1.0.0", intervalS: 30 });
+      const duplicate = await db.insert(relayCheckIns).values({ relay }).catch((err: unknown) => ((err as { cause?: unknown }).cause ?? err) as { code?: string });
+      expect((duplicate as { code?: string }).code).toBe("23505");
+    } finally {
+      await db.delete(relayCheckIns).where(eq(relayCheckIns.relay, relay));
     }
   });
 });

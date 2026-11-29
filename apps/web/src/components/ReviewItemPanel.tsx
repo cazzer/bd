@@ -46,6 +46,32 @@
 // whichever line reports the outcome, and to that line while a write is in
 // flight (so focus never falls out of the panel when the pressed button
 // disables).
+// On a server without `bd` (laptop-relay design.md decision 8) the decision
+// comes back queued for the laptop relay: the outcome line says "Pending:
+// waiting for the laptop relay" (amber), the form is held with the message
+// kept, and the panel follows the action (lib/useRelayAction.ts, every 2 s
+// while the tab is visible). When the relay reports, its answer reads as a
+// direct decision's would (lib/relayAction.ts): the usual outcome, a note
+// such as "already applied", or the relay's error; then the item is
+// re-read, the host told, and a written decision reported to `onWritten`.
+// The run's own controls stay usable meanwhile, so the person can move on.
+// The pending state is the server's, not the panel's: whenever the panel
+// shows an item (on mount, and when the host swaps the item without a
+// remount, which also resets the outcome, the held form, and the message to
+// the new item's draft) it reads the item's relay action
+// (`relayActionsFor`). One still open is followed as if just queued, so a
+// reloaded or reopened card shows "Pending: waiting for the laptop relay"
+// with the decisions held; one that failed within the last day while the
+// card was closed is shown, if the review is still open, so the person
+// sees it before deciding again. A poll that says nothing new moves neither
+// the outcome line nor focus.
+// While the decision is open and nothing is being written, each video's
+// Note button (ReviewAttachments.tsx) appends its time to the message on a
+// new line (lib/reviewAttachments.ts `appendNote`; video-review-attachments,
+// design.md decision 8) and puts the caret at the message's end; a note is
+// plain text, sent as typed.
+// Below either body, the item's hangar sessions (HangarSessions.tsx), left
+// off while it has none.
 // For any other item: its fields, its description, and a link to the
 // graph. The description and a legacy review's summary render as markdown
 // through EvidenceView (bead bodies are markdown; plain text reads the same
@@ -81,17 +107,22 @@
 // not the next. Without `decisions` the panel is the drawer's: "Accept",
 // "Request changes", nothing extra, no shortcuts, no arming.
 
-import { useEffect, useId, useRef, useState, type KeyboardEvent, type MouseEvent, type ReactNode } from "react";
-import { navigate } from "../lib/navigate.js";
-import { reviewAttachments } from "../lib/reviewAttachments.js";
+import { useEffect, useId, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
+import { addressProjects } from "../lib/navigate.js";
+import { appendNote, reviewAttachments } from "../lib/reviewAttachments.js";
 import { CARD_MOVED_TEXT, cardActions, chosenOption, describeChosen, isCardMovedRefusal, seenFor, type CardOption, type ChosenOption } from "../lib/reviewCard.js";
+import { describeRelayDecision, isRelayActionOpen, RELAY_PENDING_TEXT } from "../lib/relayAction.js";
 import { canDecide, decisionBlocked, decisionEffects, describeNotified, describeRecipient, describeThrownDecision, type ReviewDecisionKind } from "../lib/reviewDrawer.js";
-import { formatRoute, type GraphRoute } from "../lib/route.js";
+import { useRelayAction } from "../lib/useRelayAction.js";
+import type { GraphRoute } from "../lib/route.js";
+import { ShellLink } from "./ShellLink.js";
 import { HttpStatusError, trpc } from "../trpc.js";
 import { ReviewAttachments, SectionTitle, type AttachmentLayout, type AttachmentSlot } from "./ReviewAttachments.js";
 import { ReviewSessionLinks } from "./ReviewSessionLinks.js";
-import { cardShortcut, DecisionCardBody, DecisionFooter, type CardOutcome, type FooterLabels, type Refusal } from "./DecisionCard.js";
+import { admitDecisionImages, charactersToCut, decisionImagePaths, decisionRunName, thumbnailUrl, uploadDecisionImages, type AttachedImage } from "../lib/decisionImages.js";
+import { cardShortcut, DecisionCardBody, DecisionFooter, type CardOutcome, type DecisionImagesControl, type FooterLabels, type Refusal } from "./DecisionCard.js";
 import { EvidenceView } from "./EvidenceView.js";
+import { HangarSessions } from "./HangarSessions.js";
 
 type BoardItem = NonNullable<Awaited<ReturnType<typeof trpc.boardItem.query>>["item"]>;
 
@@ -149,6 +180,21 @@ export interface ReviewItemPanelProps {
   compactHeader?: boolean;
   layout?: AttachmentLayout;
   decisions?: PanelDecisions;
+}
+
+/** A decision the server queued for the laptop relay, and what the panel needs to read the relay's answer as it read a direct one. */
+interface QueuedDecision {
+  actionId: number;
+  decision: ReviewDecisionKind;
+  acceptedAs: string | undefined;
+  option: ChosenOption | null;
+  /** The review promised a notice to a recorded pane. */
+  promised: boolean;
+}
+
+/** The review promised a notice to a recorded pane (a pane and a herdr session): only then does a failed notice matter. */
+function promisesNotice(item: BoardItem): boolean {
+  return item.review !== null && !("invalid" in item.review) && item.review.pane !== null && item.review.socket !== undefined;
 }
 
 function messageOf(err: unknown, fallback: string): string {
@@ -233,8 +279,50 @@ export function ReviewItemPanel({
   const [outcome, setOutcome] = useState<CardOutcome | null>(null);
   const [refusal, setRefusal] = useState<Refusal | null>(null);
   const [needsMessage, setNeedsMessage] = useState(false);
+  /** A decision queued for the laptop relay (no `bd` on the server), followed until the relay reports it. */
+  const [queued, setQueued] = useState<QueuedDecision | null>(null);
+  const relayAction = useRelayAction(queued?.actionId ?? null);
   /** The option whose decision button has focus: its text is shown in full in the list (ReviewCardBody.tsx). */
   const [focusedOption, setFocusedOption] = useState<string | null>(null);
+  // Screenshots on the decision (lib/decisionImages.ts). `attachedRef` counts the ones still being read, so a quick second paste respects the cap.
+  const [attached, setAttached] = useState<AttachedImage[]>([]);
+  const [imageNotes, setImageNotes] = useState<string[]>([]);
+  const attachedRef = useRef<AttachedImage[]>([]);
+  const imageKey = useRef(0);
+  const imageEpoch = useRef(0);
+
+  function setAttachedImages(next: AttachedImage[]) {
+    attachedRef.current = next;
+    setAttached(next);
+  }
+
+  function clearImages() {
+    imageEpoch.current += 1;
+    setAttachedImages([]);
+    setImageNotes([]);
+  }
+
+  const imagesControl: DecisionImagesControl = {
+    attached,
+    notes: imageNotes,
+    add(files) {
+      const { accepted, refused } = admitDecisionImages(attachedRef.current.length, files);
+      setImageNotes(refused);
+      if (accepted.length === 0) return;
+      const epoch = imageEpoch.current;
+      const pending = accepted.map((file) => ({ key: `img-${(imageKey.current += 1)}`, file, url: "" }));
+      attachedRef.current = [...attachedRef.current, ...pending];
+      void Promise.all(pending.map(async (p) => ({ ...p, url: await thumbnailUrl(p.file).catch(() => "") }))).then((read) => {
+        if (epoch !== imageEpoch.current) return;
+        const byKey = new Map(read.map((r) => [r.key, r]));
+        setAttachedImages(attachedRef.current.map((a) => byKey.get(a.key) ?? a));
+      });
+    },
+    remove(key) {
+      setAttachedImages(attachedRef.current.filter((a) => a.key !== key));
+      setImageNotes([]);
+    },
+  };
   const optionIdPrefix = useId();
   const optionDescId = (id: string) => `${optionIdPrefix}-option-${id}`;
   const { timeArmed, keyArmed } = useArmed(decisions.armAfterMs);
@@ -245,9 +333,40 @@ export function ReviewItemPanel({
     if (next.trim() !== "") setNeedsMessage(false);
   }
 
+  /** Set by a Note press: once the message re-renders, focus it with the caret at its end. */
+  const caretToEnd = useRef(false);
+  useEffect(() => {
+    const box = messageRef.current;
+    if (!caretToEnd.current || box === null) return;
+    caretToEnd.current = false;
+    box.focus();
+    box.setSelectionRange(box.value.length, box.value.length);
+  }, [message]);
+
   useEffect(() => {
     titleRef.current?.focus();
   }, []);
+
+  // A read of the item's relay action still in flight is dropped once a
+  // decision starts or the item changes (bumped there).
+  const relayRead = useRef(0);
+
+  // The host swapped the item without remounting: nothing decided on the
+  // last one carries over (module header).
+  const itemKey = `${project ?? ""}/${item}`;
+  const shownKey = useRef(itemKey);
+  useEffect(() => {
+    if (shownKey.current === itemKey) return;
+    shownKey.current = itemKey;
+    relayRead.current += 1;
+    setQueued(null);
+    setOutcome(null);
+    setRefusal(null);
+    setNeedsMessage(false);
+    setFocusedOption(null);
+    setMessageState(initialDraft);
+    clearImages();
+  }, [itemKey]);
 
   useEffect(() => {
     if (project === null) return;
@@ -291,6 +410,56 @@ export function ReviewItemPanel({
     });
   }
 
+  // The relay's answer for a queued decision: pending while it waits, then
+  // the decision's own outcome and effects (re-read, tell the host), once.
+  useEffect(() => {
+    if (queued === null || relayAction === null) return;
+    const reading = describeRelayDecision(relayAction, queued.decision, queued.acceptedAs);
+    setOutcome({ ...reading.outcome, notified: reading.notified });
+    if (!reading.finished) return;
+    setQueued(null);
+    if (!reading.outcome.keepMessage) {
+      setMessage("");
+      clearImages();
+    }
+    if (reading.reread) {
+      setRefetch((n) => n + 1);
+      onDecided();
+    }
+    if (reading.written) decisions.onWritten?.(queued.decision, { notified: reading.notified, notifyFailed: queued.promised && reading.notifyFailed, option: queued.option });
+  }, [relayAction]);
+
+  // The item's relay action, read whenever another item is shown (module
+  // header): an open one is followed as if just queued; a failure the card
+  // missed is shown while the review is still open.
+  const loadedId = loaded !== null && loaded.isReview ? loaded.id : null;
+  useEffect(() => {
+    if (loadedId === null || loaded === null) return;
+    const mine = ++relayRead.current;
+    const shown = loaded;
+    trpc.relayActionsFor
+      .query({ originNodeIds: [loadedId] })
+      .then(({ actions: found }) => {
+        if (mine !== relayRead.current) return;
+        const action = found.find((a) => a.originNodeId === loadedId && a.kind === "review_decision" && a.decision !== null);
+        if (action === undefined || action.decision === null) return;
+        const shownCard = shown.isReview ? shown.card : null;
+        const chosen = action.option === null || shownCard === null ? undefined : shownCard.options.find((o) => o.id === action.option);
+        const named = chosen === undefined || shownCard === null ? null : chosenOption(shownCard, chosen);
+        const acceptedAs = named === null ? undefined : describeChosen(named);
+        const reading = describeRelayDecision(action, action.decision, acceptedAs);
+        if (isRelayActionOpen(action.state)) {
+          setQueued({ actionId: action.id, decision: action.decision, acceptedAs, option: named, promised: promisesNotice(shown) });
+          setOutcome({ ...reading.outcome, notified: reading.notified });
+        } else if (!reading.written && canDecide(shown)) {
+          setOutcome({ ...reading.outcome, notified: reading.notified });
+        }
+      })
+      .catch(() => {
+        // Not knowing is the state before this read: the card decides as usual, and a decision already waiting is refused by the server (CONFLICT).
+      });
+  }, [loadedId]);
+
   const decidable = loaded !== null && canDecide(loaded) && decisions.notice === undefined;
   const card = loaded?.isReview ? loaded.card : null;
   const actions = card !== null ? cardActions(card) : null;
@@ -305,7 +474,7 @@ export function ReviewItemPanel({
     if (e.defaultPrevented || overlayOpen || fromOwnDialog(e.target)) return;
     if (e.key === "Escape") {
       e.preventDefault();
-      if (message.trim() !== "" || pending !== null) return;
+      if (message.trim() !== "" || attached.length > 0 || pending !== null) return;
       onEscape();
     } else if (decisions.shortcuts) {
       const shortcut = cardShortcut(e, card, message);
@@ -325,9 +494,10 @@ export function ReviewItemPanel({
 
   /** `option` (an accept on a card with options) is sent with what the person saw of it. */
   async function decide(decision: ReviewDecisionKind, option?: CardOption) {
-    if (!timeArmed || project === null || loaded === null || decisionBlocked(decision, message, pending !== null)) return;
+    if (!timeArmed || project === null || loaded === null || decisionBlocked(decision, message, pending !== null || queued !== null)) return;
     const chosen = option !== undefined && card !== null ? { option: option.id, seen: seenFor(card, option) } : {};
     const named = option !== undefined && card !== null ? chosenOption(card, option) : null;
+    relayRead.current += 1;
     setPending(decision);
     setPendingOption(option?.id ?? null);
     onBusyChange?.(true);
@@ -335,18 +505,43 @@ export function ReviewItemPanel({
     setRefusal(null);
     let written: { decision: ReviewDecisionKind; report: WrittenReport } | null = null;
     try {
-      const result = await trpc.reviewDecision.mutate({ project, item: loaded.externalId, decision, message, ...chosen });
-      const effects = decisionEffects(result, named === null ? undefined : describeChosen(named));
-      const notified = describeNotified(result.notified);
-      setOutcome({ ...effects.outcome, notified });
-      if (effects.clearMessage) setMessage("");
-      if (effects.reread) {
-        setRefetch((n) => n + 1);
-        onDecided();
+      // Images upload first; a failed upload sends nothing and keeps the message and thumbnails (lib/decisionImages.ts).
+      let images: { images: string[] } | Record<string, never> = {};
+      if (attached.length > 0) {
+        const run = decisionRunName();
+        const cut = charactersToCut(message, decisionImagePaths(project, loaded.externalId, run, attached.map((a) => a.file)));
+        if (cut > 0) {
+          setRefusal({ text: `The message is too long to send beside its images: cut ${cut} character${cut === 1 ? "" : "s"}.`, detail: null });
+          return;
+        }
+        const uploaded = await uploadDecisionImages(project, loaded.externalId, attached.map((a) => a.file), { run });
+        if (!uploaded.ok) {
+          setRefusal({ text: uploaded.text, detail: null });
+          return;
+        }
+        images = { images: uploaded.paths };
       }
+      const result = await trpc.reviewDecision.mutate({ project, item: loaded.externalId, decision, message, ...chosen, ...images });
       // A failed notice matters only where one was promised (a pane and a herdr session recorded); otherwise the recipient line already said the comment is the record.
-      const promised = loaded.review !== null && !("invalid" in loaded.review) && loaded.review.pane !== null && loaded.review.socket !== undefined;
-      if (effects.written) written = { decision, report: { notified, notifyFailed: promised && result.notified?.ok === false, option: named } };
+      const promised = promisesNotice(loaded);
+      if ("queued" in result) {
+        // No `bd` on the server: the message stays in the (held) box until the relay reports.
+        setQueued({ actionId: result.actionId, decision, acceptedAs: named === null ? undefined : describeChosen(named), option: named, promised });
+        setOutcome({ tone: "pending", text: RELAY_PENDING_TEXT, keepMessage: true, notified: null });
+      } else {
+        const effects = decisionEffects(result, named === null ? undefined : describeChosen(named));
+        const notified = describeNotified(result.notified);
+        setOutcome({ ...effects.outcome, notified });
+        if (effects.clearMessage) {
+          setMessage("");
+          clearImages();
+        }
+        if (effects.reread) {
+          setRefetch((n) => n + 1);
+          onDecided();
+        }
+        if (effects.written) written = { decision, report: { notified, notifyFailed: promised && result.notified?.ok === false, option: named } };
+      }
     } catch (err) {
       const thrown = describeThrownDecision({ message: messageOf(err, "The decision was refused."), httpStatus: httpStatusOf(err) });
       // The card is not the one the person read: show the current one now
@@ -374,7 +569,25 @@ export function ReviewItemPanel({
   const attachments = loaded?.isReview ? reviewAttachments(loaded) : [];
   const staged = layout === "stage" && attachments.length > 0;
 
-  const attachmentSlot = (slotLayout: AttachmentLayout) => <ReviewAttachments attachments={attachments} layout={slotLayout} focusTitle={() => titleRef.current?.focus()} onOverlayChange={onOverlayChange} />;
+  const onTimestamp =
+    decidable && pending === null
+      ? (note: string) => {
+          caretToEnd.current = true;
+          setMessage(appendNote(message, note));
+        }
+      : undefined;
+
+  const attachmentSlot = (slotLayout: AttachmentLayout) => (
+    <ReviewAttachments
+      attachments={attachments}
+      layout={slotLayout}
+      focusTitle={() => titleRef.current?.focus()}
+      onOverlayChange={onOverlayChange}
+      options={card?.options ?? []}
+      recommend={card?.recommend ?? null}
+      {...(onTimestamp === undefined ? {} : { onTimestamp })}
+    />
+  );
 
   const body = (
     <div className="min-h-0 flex-1 space-y-5 overflow-y-auto p-4">
@@ -390,6 +603,7 @@ export function ReviewItemPanel({
         ) : (
           <PlainBody item={loaded} />
         ))}
+      {loaded && <HangarSessions workItemId={loaded.id} version={boardVersion} />}
     </div>
   );
 
@@ -414,7 +628,9 @@ export function ReviewItemPanel({
       optionDescId={optionDescId}
       outcome={outcome}
       refusal={refusal}
+      waiting={queued !== null}
       decide={(d, option) => void decide(d, option)}
+      images={imagesControl}
     />
   );
 
@@ -524,16 +740,11 @@ function Chip({ children, tone = "muted" }: { children: ReactNode; tone?: ChipTo
 }
 
 function GraphLink({ nodeId, className, children = "Open in graph" }: { nodeId: string; className: string; children?: ReactNode }) {
-  const route: GraphRoute = { view: "graph", q: null, types: [], node: nodeId };
-  function open(e: MouseEvent<HTMLAnchorElement>) {
-    if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
-    e.preventDefault();
-    navigate(route, "push");
-  }
+  const route: GraphRoute = { view: "graph", q: null, types: [], node: nodeId, projects: addressProjects() };
   return (
-    <a href={formatRoute(route)} onClick={open} className={className}>
+    <ShellLink route={route} className={className}>
       {children}
-    </a>
+    </ShellLink>
   );
 }
 

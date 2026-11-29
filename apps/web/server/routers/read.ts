@@ -29,6 +29,7 @@
 
 import {
   DEFAULT_DECAY,
+  DEFAULT_FIND_LIMIT,
   DEFAULT_FANOUT,
   DEFAULT_MAX_DEPTH,
   DEFAULT_MIN_RELEVANCE,
@@ -36,6 +37,7 @@ import {
   DEFAULT_NODE_BUDGET,
   DEFAULT_RECENT_NODES_LIMIT,
   DEFAULT_SEED_LIMIT,
+  findNodes,
   getNeighbors,
   getNodes,
   getStoreSummary,
@@ -44,6 +46,9 @@ import {
   listNodes,
   MAX_ALLOWED_DEPTH,
   MAX_FANOUT,
+  MAX_FIND_LIMIT,
+  MAX_FIND_OFFSET,
+  MAX_FIND_TEXT_LENGTH,
   MAX_LIST_LIMIT,
   MAX_LIST_NAMES,
   MAX_LIST_PREDICATES,
@@ -66,9 +71,9 @@ import {
 } from "@breakdown/core";
 import { z } from "zod";
 import { boundResponse } from "../budget.js";
-import { toListedNodeDto, toLookedUpNodeDto, toNeighborDto, toRecentNodeDto, toRetrievedNodeDto } from "../dto.js";
+import { toFoundNodeDto, toListedNodeDto, toLookedUpNodeDto, toNeighborDto, toRecentNodeDto, toRetrievedNodeDto } from "../dto.js";
 import { mapCoreError } from "../errors.js";
-import { publicProcedure, router } from "../trpc.js";
+import { humanProcedure, router } from "../trpc.js";
 
 /** See the module header — bounds the nodeTypes/sourceSystems/edgeTypes filter arrays. */
 const MAX_FILTER_VALUES = 50;
@@ -94,7 +99,7 @@ export const searchInputSchema = z.object({
   updatedSince: z.string().datetime({ offset: true }).optional(),
 });
 
-const searchProcedure = publicProcedure.input(searchInputSchema).query(async ({ ctx, input }) => {
+const searchProcedure = humanProcedure.input(searchInputSchema).query(async ({ ctx, input }) => {
   const defaultsUsed = {
     seedLimit: input.seedLimit ?? DEFAULT_SEED_LIMIT,
     minRelevance: input.minRelevance ?? DEFAULT_MIN_RELEVANCE,
@@ -172,7 +177,7 @@ export const getNeighborsInputSchema = z.object({
   cursor: neighborsCursorSchema.optional(),
 });
 
-const getNeighborsProcedure = publicProcedure.input(getNeighborsInputSchema).query(async ({ ctx, input }) => {
+const getNeighborsProcedure = humanProcedure.input(getNeighborsInputSchema).query(async ({ ctx, input }) => {
   try {
     const result = await getNeighbors(ctx.db, input.id, { limit: input.limit, cursor: input.cursor ?? null });
     return {
@@ -194,7 +199,7 @@ export const getNodesInputSchema = z.object({
   ids: z.array(z.string().min(1)).min(1, "must contain at least one id").max(1000, "must contain at most 1000 ids"),
 });
 
-const getNodesProcedure = publicProcedure.input(getNodesInputSchema).query(async ({ ctx, input }) => {
+const getNodesProcedure = humanProcedure.input(getNodesInputSchema).query(async ({ ctx, input }) => {
   let result;
   try {
     result = await getNodes(ctx.db, input.ids);
@@ -226,7 +231,7 @@ export const getStoreSummaryInputSchema = z
   })
   .optional();
 
-const getStoreSummaryProcedure = publicProcedure.input(getStoreSummaryInputSchema).query(async ({ ctx, input }) => {
+const getStoreSummaryProcedure = humanProcedure.input(getStoreSummaryInputSchema).query(async ({ ctx, input }) => {
   const recentNodesLimit = input?.recentNodesLimit;
   let summary;
   try {
@@ -301,7 +306,7 @@ const getStoreSummaryProcedure = publicProcedure.input(getStoreSummaryInputSchem
 // candidate that's still perfectly fine to report.
 export const listUnlinkedNotesInputSchema = z.object({}).optional();
 
-const listUnlinkedNotesProcedure = publicProcedure.input(listUnlinkedNotesInputSchema).query(async ({ ctx }) => {
+const listUnlinkedNotesProcedure = humanProcedure.input(listUnlinkedNotesInputSchema).query(async ({ ctx }) => {
   let summary;
   try {
     summary = await getStoreSummary(ctx.db, { recentNodesLimit: MAX_RECENT_NODES_LIMIT });
@@ -351,11 +356,17 @@ const predicateKeySchema = z.string().min(1).max(MAX_PREDICATE_KEY_LENGTH);
 const predicateSchema = z.union([
   z.object({ key: predicateKeySchema, op: z.literal("equals"), value: scalarSchema }),
   z.object({ key: predicateKeySchema, op: z.literal("oneOf"), values: z.array(scalarSchema).min(1).max(MAX_ONE_OF_VALUES) }),
+  z.object({ key: predicateKeySchema, op: z.literal("contains"), value: scalarSchema }),
 ]);
 
+/** A `list`/`find` name filter: 1–`MAX_LIST_NAMES` names, each non-empty and at most `MAX_PREDICATE_STRING_LENGTH` characters (core's `validateListNames` rule). */
+function listNamesSchema() {
+  return z.array(z.string().min(1).max(MAX_PREDICATE_STRING_LENGTH)).min(1).max(MAX_LIST_NAMES);
+}
+
 export const listInputSchema = z.object({
-  nodeTypes: z.array(z.string().min(1)).min(1).max(MAX_LIST_NAMES).optional(),
-  sourceSystems: z.array(z.string().min(1)).min(1).max(MAX_LIST_NAMES).optional(),
+  nodeTypes: listNamesSchema().optional(),
+  sourceSystems: listNamesSchema().optional(),
   /** ISO-8601 instant; only nodes updated at or after this are listed. */
   updatedSince: z.string().datetime({ offset: true }).optional(),
   where: z.array(predicateSchema).max(MAX_LIST_PREDICATES).optional(),
@@ -364,7 +375,7 @@ export const listInputSchema = z.object({
   cursor: z.object({ updatedAt: z.string().min(1).max(64), id: z.string().min(1).max(64) }).optional(),
 });
 
-const listProcedure = publicProcedure.input(listInputSchema).query(async ({ ctx, input }) => {
+const listProcedure = humanProcedure.input(listInputSchema).query(async ({ ctx, input }) => {
   let result;
   try {
     result = await listNodes(ctx.db, {
@@ -403,6 +414,78 @@ const listProcedure = publicProcedure.input(listInputSchema).query(async ({ ctx,
   );
 });
 
+// --- find ------------------------------------------------------------------
+//
+// search-results-view (design.md decision 5): the results view's one read —
+// optional text, node types, projects, reviews-only, offset paging — calling
+// core's `findNodes` (packages/core/src/find.ts), which answers the page and
+// the facet counts in one statement. Rows are summary fields only (core
+// never selects content or full metadata), so review comments and card
+// metadata never travel. The budget pass drops from the tail, so the next
+// page starts at `offset + rows kept`, never `offset + limit` — unless that
+// is past `MAX_FIND_OFFSET`, which no request may ask for: then
+// `nextOffset` is null and `capped` says the rest is out of reach until the
+// filters narrow. Public and read-only, so it serves under BRAIN_READ_ONLY
+// too.
+
+/** Where the next page starts, or `null` with `capped` when there is more but its offset would exceed `MAX_FIND_OFFSET`. */
+export function nextFindOffset(offset: number, kept: number, hasMore: boolean): { nextOffset: number | null; capped: boolean } {
+  if (!hasMore) {
+    return { nextOffset: null, capped: false };
+  }
+  const next = offset + kept;
+  return next > MAX_FIND_OFFSET ? { nextOffset: null, capped: true } : { nextOffset: next, capped: false };
+}
+
+export const findInputSchema = z.object({
+  /** Trimmed; empty means no text. */
+  text: z.string().trim().max(MAX_FIND_TEXT_LENGTH).optional(),
+  nodeTypes: listNamesSchema().optional(),
+  projects: listNamesSchema().optional(),
+  reviewsOnly: z.boolean().optional(),
+  limit: z.number().int().positive().max(MAX_FIND_LIMIT).optional(),
+  offset: z.number().int().min(0).max(MAX_FIND_OFFSET).optional(),
+});
+
+const findProcedure = humanProcedure.input(findInputSchema).query(async ({ ctx, input }) => {
+  const offset = input.offset ?? 0;
+  let result;
+  try {
+    result = await findNodes(ctx.db, {
+      text: input.text || null,
+      nodeTypes: input.nodeTypes ?? null,
+      projects: input.projects ?? null,
+      reviewsOnly: input.reviewsOnly ?? false,
+      limit: input.limit,
+      offset,
+    });
+  } catch (err) {
+    throw mapCoreError("find", err);
+  }
+
+  return boundResponse(
+    result.nodes.map(toFoundNodeDto),
+    (n) => n.id,
+    (kept, meta) => {
+      const hasMore = result.hasMore || meta.droppedIds.length > 0;
+      const { nextOffset, capped } = nextFindOffset(offset, kept.length, hasMore);
+      return {
+        nodes: kept,
+        hasMore,
+        nextOffset,
+        capped,
+        total: result.total,
+        facets: result.facets,
+        defaultsUsed: { limit: input.limit ?? DEFAULT_FIND_LIMIT },
+        truncated: meta.truncated,
+        droppedNodeIds: meta.droppedIds,
+        shrunkNodeIds: meta.shrunkIds,
+      };
+    },
+    ctx.responseCharBudget,
+  );
+});
+
 // --- resolveDefaultViews ---------------------------------------------------
 //
 // node-views (design.md decisions 7 and 8): one answer per id, in input
@@ -423,7 +506,7 @@ export const resolveDefaultViewsInputSchema = z.object({
     .max(MAX_RESOLVE_IDS, `must contain at most ${MAX_RESOLVE_IDS} ids`),
 });
 
-const resolveDefaultViewsProcedure = publicProcedure.input(resolveDefaultViewsInputSchema).query(async ({ ctx, input }) => {
+const resolveDefaultViewsProcedure = humanProcedure.input(resolveDefaultViewsInputSchema).query(async ({ ctx, input }) => {
   try {
     const results = await resolveDefaultViews(ctx.db, input.ids);
     return { results };
@@ -461,7 +544,7 @@ export const treeInputSchema = z.object({
   rootId: z.string().min(1, "must not be empty"),
 });
 
-const treeProcedure = publicProcedure.input(treeInputSchema).query(async ({ ctx, input }) => {
+const treeProcedure = humanProcedure.input(treeInputSchema).query(async ({ ctx, input }) => {
   try {
     const result = await getSubtree(ctx.db, input.rootId);
     return { rootId: result.rootId, nodes: result.nodes, truncated: result.truncated };
@@ -500,7 +583,7 @@ export const timelineInputSchema = z.object({
   cursor: z.object({ occurredAt: z.string().min(1).max(64), id: z.string().min(1).max(64) }).optional(),
 });
 
-const timelineProcedure = publicProcedure.input(timelineInputSchema).query(async ({ ctx, input }) => {
+const timelineProcedure = humanProcedure.input(timelineInputSchema).query(async ({ ctx, input }) => {
   let result;
   try {
     result = await getTimeline(ctx.db, input.anchorId, {
@@ -541,6 +624,7 @@ export const readRouter = router({
   getStoreSummary: getStoreSummaryProcedure,
   listUnlinkedNotes: listUnlinkedNotesProcedure,
   list: listProcedure,
+  find: findProcedure,
   resolveDefaultViews: resolveDefaultViewsProcedure,
   tree: treeProcedure,
   timeline: timelineProcedure,

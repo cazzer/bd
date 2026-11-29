@@ -10,13 +10,31 @@
 // Server to a second transport, so one Server per session is what keeps
 // each client's writes named after that client.
 //
-// Loopback holds here, not only in http-config.ts: startHttpServer refuses
-// to serve if the address it bound is not loopback, and every request
-// from a non-loopback peer is refused before anything else looks at it.
+// Every request, /healthz included, passes the shared admission function
+// (packages/core admission.ts; tailnet-hosting decision 2) before anything
+// else looks at it. A loopback peer with a loopback Host needs no token, as
+// before (unless a forwarding header names a remote address); anything else
+// needs an allowed Host and a live client token, of either scope — MCP is
+// where agents work (decision 9). The admitted token client is bound to the
+// session it initializes (decision 4): the session's Server records it in
+// each write's actor, and a later request on that session presenting any
+// other client — another token, or none — is refused, so one client cannot
+// continue another's session. A request refused because of the token it
+// presented — unknown or revoked (401), or a scope MCP does not accept
+// (403) — closes the token-opened session it names, but only when the
+// refusal speaks for that session's own client: its client no longer holds
+// a live token, or the scope refusal was of that same client's token. So
+// once a session's token is revoked, the client's next request also ends
+// its open SSE stream, while a garbage or unknown token naming someone
+// else's session id cannot end it. A refusal the credential did not cause
+// (no token, a foreign Host or Origin) leaves the session open
+// (hangar-queue decision 9).
 //
 // Requests are dispatched in this order:
-//   1. a non-loopback peer, then the local-only guard (request-guard.ts)
-//      → 403, before any route;
+//   1. admission: a foreign Host or Origin → 403; no usable token where
+//      one is needed → 401 with WWW-Authenticate: Bearer; a refusal the
+//      presented token caused closes the token-opened session its
+//      Mcp-Session-Id names, when it speaks for that session's client;
 //   2. a declared body over MAX_BODY_BYTES → 413;
 //   3. GET /healthz → 200 or 503 (no session, never writes);
 //   3b. POST /vocabulary/slice → the recorder's vocabulary read
@@ -25,7 +43,9 @@
 //   4. /mcp with a method other than GET/POST/DELETE → 405;
 //   5. a POST body is read here, capped at MAX_BODY_BYTES (413), parsed
 //      (400 on bad JSON), and handed to the SDK as parsedBody;
-//   6. /mcp with a session id the registry holds → that session's transport;
+//   6. /mcp with a session id the registry holds → 403 if the admitted
+//      client is not the one the session was opened by, else that
+//      session's transport;
 //   7. /mcp with a session id it does not hold → 404 + JSON-RPC -32001, so
 //      the client re-initializes. Sent here, not by the SDK: a fresh
 //      transport has no session id to compare against, and only 404s an
@@ -53,10 +73,19 @@ import type { AddressInfo } from "node:net";
 import { performance } from "node:perf_hooks";
 import type { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
-import type { VocabularySliceOptions } from "@breakdown/core";
+import {
+  admitRequest,
+  credentialFrom,
+  forwardedAddressesFrom,
+  isLoopbackAddress,
+  UNAUTHORIZED_HEADERS,
+  hasLiveToken,
+  verifyClientToken,
+  type AdmissionPolicy,
+  type ClientTokenScope,
+  type VocabularySliceOptions,
+} from "@breakdown/core";
 import type { Database } from "@breakdown/db";
-import type { LoopbackHost } from "./http-config.js";
-import { isAllowedRequest, isLoopbackAddress } from "./request-guard.js";
 import { answerVocabularySlice, MAX_VOCABULARY_BODY_BYTES, VOCABULARY_SLICE_PATH } from "./vocabulary-slice.js";
 import { createServer } from "./server.js";
 import { describeConnectionError, type Pool } from "./startup.js";
@@ -72,6 +101,8 @@ export const SHUTDOWN_GRACE_MS = 3_000;
 const SHUTDOWN_FLUSH_MS = 500;
 /** How long a refused oversized upload keeps draining before its connection is dropped. */
 const TOO_LARGE_LINGER_MS = 1_000;
+/** A person's tokens and agents' tokens alike (module header). */
+const MCP_SCOPES: readonly ClientTokenScope[] = ["human", "agent"];
 
 /** Anything the registry can hold; closing it must release the session. */
 export interface Closeable {
@@ -201,7 +232,10 @@ export interface StartHttpServerOptions {
   target: string;
   /** 0 asks the OS for an ephemeral port. */
   port: number;
-  host: LoopbackHost;
+  /** The address to bind; loopback unless the operator chose otherwise (http-config.ts). */
+  host: string;
+  /** Host names admitted besides loopback, each already through `normalizeAllowedHost`. */
+  allowedHosts: readonly string[];
   /** Tests only: narrows the vocabulary slice's reads to their own rows. */
   vocabularyScope?: VocabularySliceOptions;
 }
@@ -219,6 +253,8 @@ interface Session extends Closeable {
   server: Server;
   /** POST responses still waiting on this session's answer. */
   pending: Set<ServerResponse>;
+  /** The token client that initialized the session; null for a tokenless loopback session. */
+  tokenClient: string | null;
 }
 
 function sendJson(res: ServerResponse, status: number, body: unknown, headers: Record<string, string> = {}): void {
@@ -279,18 +315,24 @@ function readBody(req: IncomingMessage, limit: number): Promise<Buffer | undefin
   });
 }
 
+function sessionIdOf(req: IncomingMessage): string | undefined {
+  const header = req.headers["mcp-session-id"];
+  return Array.isArray(header) ? header[0] : header;
+}
+
 function track(set: Set<ServerResponse>, res: ServerResponse): void {
   set.add(res);
   res.once("close", () => set.delete(res));
 }
 
-/** Listens on host:port and serves /mcp, /healthz, and /vocabulary/slice; rejects if the listen fails (EADDRINUSE included) or the bound address is not loopback. */
+/** Listens on host:port and serves /mcp, /healthz, and /vocabulary/slice; rejects if the listen fails (EADDRINUSE included). */
 export async function startHttpServer(options: StartHttpServerOptions): Promise<RunningHttpServer> {
   const { db, readOnly, target } = options;
   const registry = createSessionRegistry<Session>({ maxSessions: MAX_SESSIONS, idleLimitMs: IDLE_LIMIT_MS, now: () => performance.now() });
   const probe = createDatabaseProbe(options.pool, HEALTH_TIMEOUT_MS);
   // Set once listening; no request is accepted before then.
   let guardPort = 0;
+  const verifyToken = (token: string) => verifyClientToken(db, token);
 
   // Requests shutdown waits for. GETs are left out: on /mcp a GET is a
   // session's SSE stream, which stays open until the session closes.
@@ -310,14 +352,14 @@ export async function startHttpServer(options: StartHttpServerOptions): Promise<
     });
   }
 
-  async function openSession(req: IncomingMessage, res: ServerResponse, parsedBody: unknown): Promise<void> {
-    const server = createServer(db, { readOnly });
+  async function openSession(req: IncomingMessage, res: ServerResponse, parsedBody: unknown, tokenClient: string | null, hangarSessionId: string | null): Promise<void> {
+    const server = createServer(db, { readOnly, ...(tokenClient === null ? {} : { tokenClient }), ...(hangarSessionId === null ? {} : { hangarSessionId }) });
     const pending = new Set<ServerResponse>();
     const transport: StreamableHTTPServerTransport = new StreamableHTTPServerTransport({
       sessionIdGenerator: randomUUID,
       enableJsonResponse: true,
       onsessioninitialized: (id) => {
-        registry.add(id, { transport, server, pending, close: () => server.close() });
+        registry.add(id, { transport, server, pending, tokenClient, close: () => server.close() });
       },
     });
     // Before connect: Protocol.connect chains its own onclose after this one.
@@ -337,13 +379,63 @@ export async function startHttpServer(options: StartHttpServerOptions): Promise<
     }
   }
 
+  /**
+   * Closes the token-opened session a request refused by its credential
+   * names, when the refusal speaks for the session's own client (module
+   * header): that client holds no live token any more, or `refusedClient`
+   * — the client whose live token was refused for its scope — is that
+   * client. A tokenless loopback session is left alone: only a token can be
+   * revoked, and a remote caller holding a leaked id must not be able to end
+   * a local session. A failed token lookup leaves the session open.
+   */
+  async function closeRefusedTokenSession(req: IncomingMessage, refusedClient: string | null): Promise<void> {
+    const sessionId = sessionIdOf(req);
+    if (sessionId === undefined) return;
+    const session = registry.get(sessionId);
+    if (session === undefined || session.tokenClient === null) return;
+    if (refusedClient !== session.tokenClient) {
+      let live: boolean;
+      try {
+        live = await hasLiveToken(db, session.tokenClient);
+      } catch (err) {
+        console.error(`[breakdown-brain] checking session ${sessionId}'s token failed: ${describeConnectionError(err)}`);
+        return;
+      }
+      if (live) return;
+    }
+    // The lookup awaited: the session may have closed or been replaced meanwhile.
+    if (registry.get(sessionId) !== session) return;
+    registry.remove(sessionId);
+    void closeQuietly(sessionId, session, "refused");
+  }
+
   async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
-    if (!isLoopbackAddress(req.socket.remoteAddress)) {
-      sendJsonRpcError(res, 403, -32000, "Forbidden: this server accepts loopback peers only");
+    // No isPublic: every MCP path, /healthz included, needs a token off loopback.
+    const policy: AdmissionPolicy = { port: guardPort, allowedHosts: options.allowedHosts, originCheck: "all-methods", scopes: MCP_SCOPES, verifyToken };
+    // The raw request-target, deliberately not URL-normalized (admission.ts header).
+    const rawUrl = req.url ?? "/";
+    const queryAt = rawUrl.indexOf("?");
+    const admission = await admitRequest(
+      {
+        method: req.method,
+        host: req.headers.host,
+        origin: req.headers.origin,
+        peerIsLoopback: isLoopbackAddress(req.socket.remoteAddress),
+        path: queryAt === -1 ? rawUrl : rawUrl.slice(0, queryAt),
+        credential: credentialFrom(req.headers),
+        forwardedFor: forwardedAddressesFrom(req.headers),
+      },
+      policy,
+    );
+    if (admission.outcome !== "allow" && admission.byCredential) {
+      await closeRefusedTokenSession(req, admission.outcome === "forbidden" ? admission.client : null);
+    }
+    if (admission.outcome === "forbidden") {
+      sendJsonRpcError(res, 403, -32000, "Forbidden: this server accepts requests only for its own or an allowed host, from local or allowed origins");
       return;
     }
-    if (!isAllowedRequest({ host: req.headers.host, origin: req.headers.origin }, guardPort)) {
-      sendJsonRpcError(res, 403, -32000, "Forbidden: this server accepts loopback requests from local origins only");
+    if (admission.outcome === "unauthorized") {
+      sendJsonRpcError(res, 401, -32000, "Unauthorized: a client token is required", { ...UNAUTHORIZED_HEADERS });
       return;
     }
     const declaredLength = req.headers["content-length"];
@@ -408,12 +500,15 @@ export async function startHttpServer(options: StartHttpServerOptions): Promise<
       }
     }
 
-    const header = req.headers["mcp-session-id"];
-    const sessionId = Array.isArray(header) ? header[0] : header;
+    const sessionId = sessionIdOf(req);
     if (sessionId !== undefined) {
       const session = registry.get(sessionId);
       if (!session) {
         sendJsonRpcError(res, 404, -32001, "Session not found");
+        return;
+      }
+      if (admission.client !== session.tokenClient) {
+        sendJsonRpcError(res, 403, -32000, "Forbidden: this session belongs to another client");
         return;
       }
       registry.touch(sessionId);
@@ -422,7 +517,7 @@ export async function startHttpServer(options: StartHttpServerOptions): Promise<
       return;
     }
     if (method === "POST") {
-      await openSession(req, res, parsedBody);
+      await openSession(req, res, parsedBody, admission.client, admission.sessionId);
       return;
     }
     sendJsonRpcError(res, 400, -32000, "Bad Request: Mcp-Session-Id header is required");
@@ -437,7 +532,10 @@ export async function startHttpServer(options: StartHttpServerOptions): Promise<
       });
     }
     handle(req, res).catch((err: unknown) => {
-      console.error(`[breakdown-brain] ${req.method} ${req.url} failed: ${describeConnectionError(err)}`);
+      // The method and the path only: a query string is never logged.
+      const rawUrl = req.url ?? "/";
+      const queryAt = rawUrl.indexOf("?");
+      console.error(`[breakdown-brain] ${req.method} ${queryAt === -1 ? rawUrl : rawUrl.slice(0, queryAt)} failed: ${describeConnectionError(err)}`);
       if (!res.headersSent) sendJsonRpcError(res, 500, -32603, "Internal server error");
       else res.end();
     });
@@ -452,10 +550,6 @@ export async function startHttpServer(options: StartHttpServerOptions): Promise<
   });
 
   const address = httpServer.address() as AddressInfo;
-  if (!isLoopbackAddress(address.address)) {
-    await new Promise<void>((resolve) => httpServer.close(() => resolve()));
-    throw new Error(`refusing to serve on ${address.address}: HTTP mode binds a loopback address only`);
-  }
   httpServer.on("error", (err) => {
     console.error(`[breakdown-brain] http server error: ${describeConnectionError(err)}`);
   });

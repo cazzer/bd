@@ -14,9 +14,9 @@
 // the tail (the least urgent, oldest-updated of the last column order) when
 // the serialized answer would exceed the response budget, naming them in
 // `droppedCardIds`. `truncated` is the OR of the two, so the board has one
-// honest flag. Epics are unbounded here: at most one row per item, a title
-// and three short fields each, and dropping a lane header would orphan its
-// cards.
+// honest flag. Epics are unbounded here: at most one row per item, a title,
+// three short fields, and the milestone's id and title each, and dropping a
+// lane header would orphan its cards.
 //
 // `boardItem` (board-visual-reviews, design.md decision 2) is the drawer's
 // read: one item of one project by its external id, with content, labels,
@@ -38,7 +38,7 @@ import { z } from "zod";
 import { boundResponse } from "../budget.js";
 import { toBeadsProjectDto, toBoardCardDto, toBoardItemDto, toPendingReviewDto } from "../dto.js";
 import { mapCoreError } from "../errors.js";
-import { publicProcedure, router } from "../trpc.js";
+import { agentProcedure, humanProcedure, router } from "../trpc.js";
 
 export const boardInputSchema = z.object({
   /** Project keys to read; absent reads every registered project, an empty list reads none. */
@@ -48,7 +48,7 @@ export const boardInputSchema = z.object({
     .optional(),
 });
 
-const boardProcedure = publicProcedure.input(boardInputSchema).query(async ({ ctx, input }) => {
+const boardProcedure = humanProcedure.input(boardInputSchema).query(async ({ ctx, input }) => {
   let board;
   try {
     board = await getWorkBoard(ctx.db, { projects: input.projects });
@@ -74,7 +74,7 @@ export type LastIngest =
   | { ok: true; at: string; changed: boolean; nodes: { created: number; updated: number; unchanged: number } }
   | { ok: false; at: string; error: string };
 
-const beadsProjectsProcedure = publicProcedure.query(async ({ ctx }) => {
+const beadsProjectsProcedure = agentProcedure.query(async ({ ctx }) => {
   try {
     const projects = await listBeadsProjects(ctx.db);
     // Core cannot know a rolled-back failure, so the last-ingest outcome is joined here from the watcher's in-memory record: null with no watcher or no attempt yet.
@@ -101,16 +101,16 @@ export const boardItemInputSchema = z.object({
   item: z.string().min(1).max(MAX_BOARD_ITEM_ID_LENGTH),
 });
 
-const boardItemProcedure = publicProcedure.input(boardItemInputSchema).query(async ({ ctx, input }) => {
+const boardItemProcedure = humanProcedure.input(boardItemInputSchema).query(async ({ ctx, input }) => {
   try {
     const item = await getBoardItem(ctx.db, { project: input.project, externalId: input.item });
-    return { item: item === null ? null : toBoardItemDto(item) };
+    return { item: item === null ? null : toBoardItemDto(item, ctx.reviewImageRoot) };
   } catch (err) {
     throw mapCoreError("boardItem", err);
   }
 });
 
-const reviewQueueProcedure = publicProcedure.query(async ({ ctx }) => {
+const reviewQueueProcedure = humanProcedure.query(async ({ ctx }) => {
   try {
     const queue = await listPendingReviews(ctx.db);
     return { reviews: queue.reviews.map(toPendingReviewDto), total: queue.total, truncated: queue.truncated };

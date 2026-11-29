@@ -6,8 +6,9 @@
 //
 // `Route` is a discriminated union on `view`: the graph view, — node-
 // views, design.md decision 5 — the feed view, — code-view, design.md
-// decision 2 — the code view, and — timeline-view, design.md decision 4 —
-// the timeline view. Another way of looking at the same items is added by
+// decision 2 — the code view, — timeline-view, design.md decision 4 —
+// the timeline view, the board, the roadmap, the inbox, and — search-results-view,
+// design.md decision 6 — the search results view. Another way of looking at the same items is added by
 // widening the union and teaching `parseRoute`/`formatRoute` its name;
 // nothing about the existing views has to move, which is exactly what
 // adding the feed proved and the code view and the timeline repeated.
@@ -40,8 +41,14 @@ export const TIMELINE_VIEW_PATH = "/timeline";
 /** The board view's path (live-beads-board). `parseRoute` also accepts it with one trailing slash. */
 export const BOARD_VIEW_PATH = "/board";
 
+/** The roadmap view (roadmap-milestones, design.md decision 6). `parseRoute` also accepts it with one trailing slash. */
+export const ROADMAP_VIEW_PATH = "/roadmap";
+
 /** The inbox view (inbox.ts in core). `parseRoute` also accepts it with one trailing slash. */
 export const INBOX_VIEW_PATH = "/inbox";
+
+/** The search results view (search-results-view). `parseRoute` also accepts it with one trailing slash. */
+export const SEARCH_VIEW_PATH = "/search";
 
 /** The force-graph view: the submitted query, the node-type filters it was submitted with, and the selected node. `null`/`[]` mean absent. */
 export interface GraphRoute {
@@ -49,12 +56,16 @@ export interface GraphRoute {
   q: string | null;
   types: string[];
   node: string | null;
+  /** The reader's chosen projects, carried for the shell header (shared-nav-header, design.md decision 2); the graph is not filtered by them. */
+  projects: string[];
 }
 
 /** The feed view (node-views, design.md decision 5): the id of the `view` node whose filter it draws, or `null` when the address names none — FeedView's "no view" empty state, never a redirect. */
 export interface FeedRoute {
   view: "feed";
   viewId: string | null;
+  /** Carried, not filtered by (see `GraphRoute.projects`). */
+  projects: string[];
 }
 
 /**
@@ -68,6 +79,8 @@ export interface CodeRoute {
   view: "code";
   viewId: string | null;
   node: string | null;
+  /** Carried, not filtered by (see `GraphRoute.projects`). */
+  projects: string[];
 }
 
 /**
@@ -86,6 +99,8 @@ export interface TimelineRoute {
   viewId: string | null;
   node: string | null;
   types: string[];
+  /** Carried, not filtered by (see `GraphRoute.projects`). */
+  projects: string[];
 }
 
 /**
@@ -107,6 +122,19 @@ export interface BoardRoute {
 }
 
 /**
+ * The roadmap (roadmap-milestones, design.md decision 6): the chosen
+ * project keys as repeated `project` parameters, the board's rule, and the
+ * external id of the item whose drawer is open. An empty `projects` is
+ * every registered project; `null` for the item means no drawer is open.
+ * A route, not a view-node renderer, so it has no `view` parameter.
+ */
+export interface RoadmapRoute {
+  view: "roadmap";
+  projects: string[];
+  item: string | null;
+}
+
+/**
  * The inbox: the selected item — an inbox item's id, or `<project>/<bead>`
  * for a board review listed in Needs me — or `null` for the first one; and
  * the source filter (`review`, or an inbox source such as `gmail`), or
@@ -116,10 +144,27 @@ export interface InboxRoute {
   view: "inbox";
   item: string | null;
   source?: string | null;
+  /** Carried, not filtered by (see `GraphRoute.projects`). */
+  projects: string[];
+}
+
+/**
+ * The search results view (search-results-view, design.md decision 6):
+ * the submitted text, the chosen node types (repeated `type`, the graph's
+ * rule), the chosen projects (repeated `project`, the board's rule), and
+ * whether only reviews are listed (`review=1`). `null`/`[]`/`false` mean
+ * absent — no text lists every node that passes the filters.
+ */
+export interface SearchRoute {
+  view: "search";
+  q: string | null;
+  types: string[];
+  projects: string[];
+  reviewsOnly: boolean;
 }
 
 /** Every addressable view. A future view widens this union. */
-export type Route = GraphRoute | FeedRoute | CodeRoute | TimelineRoute | BoardRoute | InboxRoute;
+export type Route = GraphRoute | FeedRoute | CodeRoute | TimelineRoute | BoardRoute | RoadmapRoute | InboxRoute | SearchRoute;
 
 /** `s` trimmed, or `null` when it is missing or whitespace-only — mirrors `runSearch`'s own trim, so `?q=%20` and no `q` at all mean the same thing. */
 function nonEmpty(s: string | null): string | null {
@@ -143,7 +188,7 @@ function nonEmpty(s: string | null): string | null {
  */
 export function graphRouteFromSearch(search: string): GraphRoute {
   const params = new URLSearchParams(search);
-  return { view: "graph", q: nonEmpty(params.get("q")), types: typesFrom(params), node: nonEmpty(params.get("node")) };
+  return { view: "graph", q: nonEmpty(params.get("q")), types: typesFrom(params), node: nonEmpty(params.get("node")), projects: projectsFrom(params) };
 }
 
 /** Every `type` parameter, trimmed, empties dropped, duplicates collapsed to their first occurrence, order otherwise kept — the graph's rule, which the timeline shares. */
@@ -167,7 +212,7 @@ function typesFrom(params: URLSearchParams): string[] {
  */
 function feedRouteFromSearch(search: string): FeedRoute {
   const params = new URLSearchParams(search);
-  return { view: "feed", viewId: nonEmpty(params.get("view")) };
+  return { view: "feed", viewId: nonEmpty(params.get("view")), projects: projectsFrom(params) };
 }
 
 /**
@@ -178,7 +223,7 @@ function feedRouteFromSearch(search: string): FeedRoute {
  */
 function codeRouteFromSearch(search: string): CodeRoute {
   const params = new URLSearchParams(search);
-  return { view: "code", viewId: nonEmpty(params.get("view")), node: nonEmpty(params.get("node")) };
+  return { view: "code", viewId: nonEmpty(params.get("view")), node: nonEmpty(params.get("node")), projects: projectsFrom(params) };
 }
 
 /**
@@ -189,7 +234,7 @@ function codeRouteFromSearch(search: string): CodeRoute {
  */
 function timelineRouteFromSearch(search: string): TimelineRoute {
   const params = new URLSearchParams(search);
-  return { view: "timeline", viewId: nonEmpty(params.get("view")), node: nonEmpty(params.get("node")), types: typesFrom(params) };
+  return { view: "timeline", viewId: nonEmpty(params.get("view")), node: nonEmpty(params.get("node")), types: typesFrom(params), projects: projectsFrom(params) };
 }
 
 /**
@@ -200,6 +245,17 @@ function timelineRouteFromSearch(search: string): TimelineRoute {
  */
 function boardRouteFromSearch(search: string): BoardRoute {
   const params = new URLSearchParams(search);
+  return { view: "board", viewId: nonEmpty(params.get("view")), projects: projectsFrom(params), item: nonEmpty(params.get("item")) };
+}
+
+/** The roadmap's parameters from a query string alone: `project` through the board's collector, `item` through the same trim; anything else (a board's `view` included) is ignored. */
+function roadmapRouteFromSearch(search: string): RoadmapRoute {
+  const params = new URLSearchParams(search);
+  return { view: "roadmap", projects: projectsFrom(params), item: nonEmpty(params.get("item")) };
+}
+
+/** Every `project` parameter, trimmed, empties dropped, duplicates collapsed to their first occurrence, order otherwise kept — the board's rule, which every route shares (shared-nav-header, design.md decision 2). */
+export function projectsFrom(params: URLSearchParams): string[] {
   const projects: string[] = [];
   for (const raw of params.getAll("project")) {
     const project = raw.trim();
@@ -207,16 +263,28 @@ function boardRouteFromSearch(search: string): BoardRoute {
       projects.push(project);
     }
   }
-  return { view: "board", viewId: nonEmpty(params.get("view")), projects, item: nonEmpty(params.get("item")) };
+  return projects;
+}
+
+/**
+ * The search view's parameters from a query string alone (search-results-
+ * view). `q` through the graph's trim, `type` and `project` through their
+ * shared collectors, and `review` true only when it is exactly `1`;
+ * anything else is ignored.
+ */
+function searchRouteFromSearch(search: string): SearchRoute {
+  const params = new URLSearchParams(search);
+  return { view: "search", q: nonEmpty(params.get("q")), types: typesFrom(params), projects: projectsFrom(params), reviewsOnly: params.get("review") === "1" };
 }
 
 /**
  * The route a `pathname` + `search` pair names, or `null` when the path is
  * not a view we have — the caller's cue to redirect to
  * `formatRoute(graphRouteFromSearch(search))`. Exactly `/graph`, `/feed`,
- * `/code`, `/timeline`, or `/board` (one trailing slash tolerated, no case folding)
- * is a view; `/`, `/list`, `/graph/x`, `/feed/x`, `/code/x`,
- * `/timeline/x`, `/board/x` are all unknown.
+ * `/code`, `/timeline`, `/board`, `/roadmap`, `/inbox`, or `/search` (one
+ * trailing slash tolerated, no case folding) is a view; `/`, `/list`,
+ * `/graph/x`, `/feed/x`, `/code/x`, `/timeline/x`, `/board/x`,
+ * `/roadmap/x`, `/search/x` are all unknown.
  */
 export function parseRoute(pathname: string, search: string): Route | null {
   const path = pathname.length > 1 && pathname.endsWith("/") ? pathname.slice(0, -1) : pathname;
@@ -235,10 +303,18 @@ export function parseRoute(pathname: string, search: string): Route | null {
   if (path === BOARD_VIEW_PATH) {
     return boardRouteFromSearch(search);
   }
+  if (path === ROADMAP_VIEW_PATH) {
+    return roadmapRouteFromSearch(search);
+  }
+  if (path === SEARCH_VIEW_PATH) {
+    return searchRouteFromSearch(search);
+  }
   if (path === INBOX_VIEW_PATH) {
     const params = new URLSearchParams(search);
     const source = nonEmpty(params.get("source"));
-    return source === null ? { view: "inbox", item: nonEmpty(params.get("item")) } : { view: "inbox", item: nonEmpty(params.get("item")), source };
+    const item = nonEmpty(params.get("item"));
+    const projects = projectsFrom(params);
+    return source === null ? { view: "inbox", item, projects } : { view: "inbox", item, source, projects };
   }
   return null;
 }
@@ -247,8 +323,11 @@ export function parseRoute(pathname: string, search: string): Route | null {
  * The URL (path + query string, no origin) for a route. Parameters are
  * emitted in a fixed order — for the graph `q`, each `type` in order,
  * `node`; for the feed just `view`; for the code view `view` then `node`;
- * for the timeline `view`, `node`, then each `type` in order; for the board
- * `view`, each `project` in order, then `item` — and
+ * for the timeline `view`, `node`, then each `type` in order; for the inbox
+ * `item` then `source` (each of these five then each `project` in order);
+ * for the board `view`, each `project` in order, then `item`; for the
+ * roadmap each `project` in order, then `item`; for the search view `q`,
+ * each `type`, each `project`, then `review=1` only when set — and
  * absent ones are omitted, so two structurally equal routes always
  * format to the same string: lib/navigate.ts relies on that to skip a
  * history write when nothing changed. Round-trips through `parseRoute`.
@@ -265,14 +344,35 @@ export function formatRoute(route: Route): string {
       return formatTimelineRoute(route);
     case "board":
       return formatBoardRoute(route);
+    case "roadmap":
+      return formatRoadmapRoute(route);
+    case "search":
+      return formatSearchRoute(route);
     case "inbox": {
       const params = new URLSearchParams();
       if (route.item !== null) params.set("item", route.item);
       if (route.source != null) params.set("source", route.source);
+      appendProjects(params, route.projects);
       const query = params.toString();
       return query === "" ? INBOX_VIEW_PATH : `${INBOX_VIEW_PATH}?${query}`;
     }
   }
+}
+
+/** Each `project` in order. Graph, feed, code, timeline and inbox append it after their own parameters, so their addresses without one are unchanged. */
+function appendProjects(params: URLSearchParams, projects: readonly string[]): void {
+  for (const project of projects) {
+    params.append("project", project);
+  }
+}
+
+/**
+ * `route` with its `projects` replaced, nothing else touched — how the
+ * shell header builds every link it draws (shared-nav-header, design.md
+ * decision 2), so the chosen project follows the reader to any view.
+ */
+export function withProjects<R extends Route>(route: R, projects: readonly string[]): R {
+  return { ...route, projects: [...projects] };
 }
 
 function formatGraphRoute(route: GraphRoute): string {
@@ -286,17 +386,19 @@ function formatGraphRoute(route: GraphRoute): string {
   if (route.node !== null) {
     params.set("node", route.node);
   }
+  appendProjects(params, route.projects);
   const query = params.toString();
   return query.length > 0 ? `${GRAPH_VIEW_PATH}?${query}` : GRAPH_VIEW_PATH;
 }
 
 function formatFeedRoute(route: FeedRoute): string {
-  if (route.viewId === null) {
-    return FEED_VIEW_PATH;
-  }
   const params = new URLSearchParams();
-  params.set("view", route.viewId);
-  return `${FEED_VIEW_PATH}?${params.toString()}`;
+  if (route.viewId !== null) {
+    params.set("view", route.viewId);
+  }
+  appendProjects(params, route.projects);
+  const query = params.toString();
+  return query.length > 0 ? `${FEED_VIEW_PATH}?${query}` : FEED_VIEW_PATH;
 }
 
 function formatCodeRoute(route: CodeRoute): string {
@@ -307,6 +409,7 @@ function formatCodeRoute(route: CodeRoute): string {
   if (route.node !== null) {
     params.set("node", route.node);
   }
+  appendProjects(params, route.projects);
   const query = params.toString();
   return query.length > 0 ? `${CODE_VIEW_PATH}?${query}` : CODE_VIEW_PATH;
 }
@@ -322,6 +425,7 @@ function formatTimelineRoute(route: TimelineRoute): string {
   for (const type of route.types) {
     params.append("type", type);
   }
+  appendProjects(params, route.projects);
   const query = params.toString();
   return query.length > 0 ? `${TIMELINE_VIEW_PATH}?${query}` : TIMELINE_VIEW_PATH;
 }
@@ -339,4 +443,34 @@ function formatBoardRoute(route: BoardRoute): string {
   }
   const query = params.toString();
   return query.length > 0 ? `${BOARD_VIEW_PATH}?${query}` : BOARD_VIEW_PATH;
+}
+
+function formatRoadmapRoute(route: RoadmapRoute): string {
+  const params = new URLSearchParams();
+  for (const project of route.projects) {
+    params.append("project", project);
+  }
+  if (route.item !== null) {
+    params.set("item", route.item);
+  }
+  const query = params.toString();
+  return query.length > 0 ? `${ROADMAP_VIEW_PATH}?${query}` : ROADMAP_VIEW_PATH;
+}
+
+function formatSearchRoute(route: SearchRoute): string {
+  const params = new URLSearchParams();
+  if (route.q !== null) {
+    params.set("q", route.q);
+  }
+  for (const type of route.types) {
+    params.append("type", type);
+  }
+  for (const project of route.projects) {
+    params.append("project", project);
+  }
+  if (route.reviewsOnly) {
+    params.set("review", "1");
+  }
+  const query = params.toString();
+  return query.length > 0 ? `${SEARCH_VIEW_PATH}?${query}` : SEARCH_VIEW_PATH;
 }

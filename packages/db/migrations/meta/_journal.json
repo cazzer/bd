@@ -43,6 +43,48 @@
       "when": 1788394662452,
       "tag": "0005_blocks_acyclic_set_semantics",
       "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "7",
+      "when": 1794602891744,
+      "tag": "0006_client_tokens",
+      "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "7",
+      "when": 1794604945974,
+      "tag": "0007_client_token_scope",
+      "breakpoints": true
+    },
+    {
+      "idx": 8,
+      "version": "7",
+      "when": 1794683465307,
+      "tag": "0008_hangar_queue",
+      "breakpoints": true
+    },
+    {
+      "idx": 9,
+      "version": "7",
+      "when": 1794697858250,
+      "tag": "0009_laptop_relay",
+      "breakpoints": true
+    },
+    {
+      "idx": 10,
+      "version": "7",
+      "when": 1794702910991,
+      "tag": "0010_relay_origin_idx",
+      "breakpoints": true
+    },
+    {
+      "idx": 11,
+      "version": "7",
+      "when": 1794708750248,
+      "tag": "0011_hangar_capacity_at",
+      "breakpoints": true
     }
   ]
 }

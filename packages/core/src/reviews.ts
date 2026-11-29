@@ -6,10 +6,12 @@
 // A review is a beads issue labelled exactly `review` (REVIEW_LABEL);
 // `review:changes` is a separate label marking a review sent back, and does
 // not by itself make an item a review. Its beads metadata key `review`
-// holds `{ images, pane, socket?, summary }`: absolute screenshot paths (at
-// most MAX_REVIEW_IMAGES, each under MAX_REVIEW_IMAGE_PATH_LENGTH, no
-// control characters), the requester's herdr pane id or null (a letter or
-// digit, then letters, digits, `:`, `_`, `.`, `-`; never a flag), the herdr
+// holds `{ images, pane, socket?, summary }`: screenshot paths (at most
+// MAX_REVIEW_IMAGES, each under MAX_REVIEW_IMAGE_PATH_LENGTH, no control
+// characters; absolute, or relative to the server's media root as
+// REVIEW_RELATIVE_PATH_PATTERN spells it), the requester's herdr pane id
+// or null (a letter or digit, then letters, digits, `:`, `_`, `.`, `-`;
+// never a flag), the herdr
 // server socket that pane id belongs to (pane ids are scoped to one herdr
 // server; absolute, at most MAX_REVIEW_SOCKET_PATH_LENGTH, no control
 // characters; the key is present only when recorded), and a summary fitted
@@ -17,9 +19,17 @@
 // value that breaks the contract becomes `{ invalid: true }`, so one bad
 // review cannot fail a tracker's load. It is idempotent — a stored
 // `{ invalid: true }` normalizes to itself — so readers can re-apply it to
-// whatever the store holds. Images are only checked for being absolute here;
-// whether one is under REVIEW_IMAGE_ROOT is the image route's question
+// whatever the store holds. Images are only checked for shape here; whether
+// an absolute one is under REVIEW_IMAGE_ROOT is the image route's question
 // (`isInsideReviewRoot`, lexical; the route also realpaths).
+//
+// Relative paths (remote-review-media, design.md decision 4). A review filed
+// against a remote host stores `<project>/<item-id>/<run>/<NN-name>`, which
+// the server resolves against its media root. A relative path is `/`-joined
+// segments that each start with a letter or digit and hold only letters,
+// digits, `.`, `_`, `-`, so `..`, `.`, empty segments, and backslashes never
+// pass. Absolute paths keep their old meaning, so reviews filed before stay
+// valid.
 //
 // Size budget. A node's metadata is capped at 50,000 characters of JSON by
 // the write path (DEFAULT_MAX_METADATA_LENGTH), and JSON escaping can grow
@@ -64,6 +74,16 @@
 // several. Absent, null, and empty are absent in the output; anything else
 // that breaks the pattern makes the review `{ invalid: true }`, as a bad
 // option id does. A review without a key normalizes exactly as before.
+//
+// Videos (video-review-attachments, design.md decisions 1 and 3). An
+// attachment may be `{ kind: "video", path, poster?, caption?, pair?,
+// option? }`, keys in that order; `path` and `poster` obey the image path
+// rule. `option` names one of the card's option ids — the cut that option
+// would ship — so it is invalid on a card without options, when it names no
+// option, when two videos name the same option, or together with `pair`.
+// `option` and `poster` on any other kind are unknown keys, dropped like
+// any other. Videos count toward MAX_REVIEW_ATTACHMENTS; the legacy
+// `images` list holds image attachments only.
 
 import os from "node:os";
 import path from "node:path";
@@ -81,11 +101,18 @@ export const REVIEW_IMAGE_ROOT = path.join(os.homedir(), ".local", "share", "bre
 
 export const MAX_REVIEW_IMAGES = 20;
 export const MAX_REVIEW_IMAGE_PATH_LENGTH = 512;
+/** A stored path relative to the server's media root (module header). */
+const REVIEW_RELATIVE_PATH_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*(?:\/[A-Za-z0-9][A-Za-z0-9._-]*)*$/;
 export const REVIEW_PANE_PATTERN = /^[A-Za-z0-9][A-Za-z0-9:_.-]{0,63}$/;
 export const MAX_REVIEW_SOCKET_PATH_LENGTH = 512;
 export const MAX_REVIEW_SUMMARY_LENGTH = 2000;
 export const MAX_REVIEW_COMMENTS = 100;
 export const MAX_REVIEW_COMMENT_LENGTH = 4000;
+/** A review decision's message: room left in a comment for its prefix, `Changes requested: ` (19) or `Accepted: <option> — ` (at most 29 with a 16-character id). */
+export const MAX_REVIEW_DECISION_MESSAGE_LENGTH = MAX_REVIEW_COMMENT_LENGTH - 32;
+/** What a review decision's message refuses: C0 controls but newline and tab, DEL, C1 controls, and the bidi embedding/override/isolate characters. */
+// eslint-disable-next-line no-control-regex
+export const REVIEW_DECISION_MESSAGE_REFUSED_CHARS = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/;
 export const MAX_REVIEW_COMMENT_AUTHOR_LENGTH = 200;
 export const MAX_REVIEW_COMMENT_ID_LENGTH = 200;
 /** Cap on `JSON.stringify(review_comments).length`; see the module header. */
@@ -110,7 +137,7 @@ export const MAX_REVIEW_ATTACHMENT_SOURCE_LENGTH = 8000;
 /** A review's key: a lower-case letter or digit, then up to 39 lower-case letters, digits, `_`, `-`. */
 export const REVIEW_KEY_PATTERN = /^[a-z0-9][a-z0-9_-]{0,39}$/;
 export const MAX_REVIEW_KEY_LENGTH = 40;
-export const REVIEW_ATTACHMENT_KINDS = ["image", "mermaid", "diff"] as const;
+export const REVIEW_ATTACHMENT_KINDS = ["image", "video", "mermaid", "diff"] as const;
 export const REVIEW_ATTACHMENT_PAIRS = ["before", "after"] as const;
 
 // eslint-disable-next-line no-control-regex
@@ -133,10 +160,22 @@ export interface ReviewOption {
 
 export interface ReviewImageAttachment {
   kind: "image";
-  /** Absolute; the same rule as `ReviewMetadata.images`. */
+  /** Absolute, or relative to the media root; the same rule as `ReviewMetadata.images`. */
   path: string;
   caption?: string;
   pair?: ReviewAttachmentPair;
+}
+
+export interface ReviewVideoAttachment {
+  kind: "video";
+  /** The same rule as an image attachment's path. */
+  path: string;
+  /** An image shown before the video plays; the same rule as `path`. */
+  poster?: string;
+  caption?: string;
+  pair?: ReviewAttachmentPair;
+  /** The id of the card option this video is the cut of; never with `pair`. */
+  option?: string;
 }
 
 export interface ReviewSourceAttachment {
@@ -146,7 +185,7 @@ export interface ReviewSourceAttachment {
   pair?: ReviewAttachmentPair;
 }
 
-export type ReviewAttachment = ReviewImageAttachment | ReviewSourceAttachment;
+export type ReviewAttachment = ReviewImageAttachment | ReviewVideoAttachment | ReviewSourceAttachment;
 
 export interface ReviewMetadata {
   images: string[];
@@ -264,9 +303,15 @@ export function normalizeReviewMetadata(raw: unknown): ReviewMetadata | InvalidR
   return JSON.stringify(review).length > MAX_REVIEW_METADATA_CHARS ? { ...INVALID } : review;
 }
 
-/** An image path as the review contract accepts it: absolute, bounded, no control characters. */
+/** An image path as the review contract accepts it: bounded, no control characters, and absolute or a relative path of safe segments (module header). */
 function isReviewImagePath(value: unknown): value is string {
-  return typeof value === "string" && value.length > 0 && value.length <= MAX_REVIEW_IMAGE_PATH_LENGTH && !CONTROL_CHAR.test(value) && path.isAbsolute(value);
+  return (
+    typeof value === "string" &&
+    value.length > 0 &&
+    value.length <= MAX_REVIEW_IMAGE_PATH_LENGTH &&
+    !CONTROL_CHAR.test(value) &&
+    (path.isAbsolute(value) || REVIEW_RELATIVE_PATH_PATTERN.test(value))
+  );
 }
 
 const ABSENT = Symbol("absent");
@@ -343,9 +388,15 @@ export function normalizeDecisionCard(raw: Record<string, unknown>): DecisionCar
   if (rawAttachments !== undefined && rawAttachments !== null) {
     if (!Array.isArray(rawAttachments) || rawAttachments.length > MAX_REVIEW_ATTACHMENTS) return null;
     const attachments: ReviewAttachment[] = [];
+    const optionIds = new Set((card.options ?? []).map((o) => o.id));
+    const optionsWithVideo = new Set<string>();
     for (const rawAttachment of rawAttachments) {
-      const attachment = normalizeAttachment(rawAttachment);
+      const attachment = normalizeAttachment(rawAttachment, optionIds);
       if (attachment === null) return null;
+      if (attachment.kind === "video" && attachment.option !== undefined) {
+        if (optionsWithVideo.has(attachment.option)) return null;
+        optionsWithVideo.add(attachment.option);
+      }
       attachments.push(attachment);
     }
     if (attachments.length > 0) card.attachments = attachments;
@@ -354,7 +405,8 @@ export function normalizeDecisionCard(raw: Record<string, unknown>): DecisionCar
   return card;
 }
 
-function normalizeAttachment(raw: unknown): ReviewAttachment | null {
+/** One attachment under the contract, or null; `optionIds` are the card's option ids, for a video's `option`. */
+function normalizeAttachment(raw: unknown, optionIds: ReadonlySet<string>): ReviewAttachment | null {
   if (!isPlainObject(raw)) return null;
   const caption = optionalText(raw["caption"], MAX_REVIEW_ATTACHMENT_CAPTION_LENGTH);
   if (caption === null) return null;
@@ -371,6 +423,23 @@ function normalizeAttachment(raw: unknown): ReviewAttachment | null {
     const imagePath = raw["path"];
     if (!isReviewImagePath(imagePath)) return null;
     return { kind, path: imagePath, ...extras };
+  }
+  if (kind === "video") {
+    const videoPath = raw["path"];
+    if (!isReviewImagePath(videoPath)) return null;
+    const rawPoster = raw["poster"];
+    let poster: string | undefined;
+    if (rawPoster !== undefined && rawPoster !== null) {
+      if (!isReviewImagePath(rawPoster)) return null;
+      poster = rawPoster;
+    }
+    const rawOption = raw["option"];
+    let option: string | undefined;
+    if (rawOption !== undefined && rawOption !== null) {
+      if (typeof rawOption !== "string" || !optionIds.has(rawOption) || pair !== undefined) return null;
+      option = rawOption;
+    }
+    return { kind, path: videoPath, ...(poster === undefined ? {} : { poster }), ...extras, ...(option === undefined ? {} : { option }) };
   }
   if (kind === "mermaid" || kind === "diff") {
     const source = raw["source"];
@@ -476,4 +545,55 @@ export function normalizeReviewComments(raw: unknown): ReviewComment[] {
 export function isInsideReviewRoot(candidate: string, root: string = REVIEW_IMAGE_ROOT): boolean {
   const rel = path.relative(root, path.resolve(candidate));
   return rel !== "" && !rel.startsWith("..") && !path.isAbsolute(rel);
+}
+
+// Decision images (review-decision-images, design.md decisions 1–3). A
+// person deciding a review may attach up to MAX_DECISION_IMAGES screenshots,
+// each at most MAX_DECISION_IMAGE_BYTES (the board's cap; the upload route
+// keeps its own). The board uploads them to `/review-uploads/` and the
+// decision carries their paths relative to the media root, which must name
+// the decision's own project and item: `<project>/<item>/<run>/<name>`, run
+// and name each a SEGMENT (a letter or digit first, then letters, digits,
+// `.`, `_`, `-`, at most 255), the name ending in one of DECISION_IMAGE_TYPES.
+// The comment records them after the message as `decisionCommentImagesBlock`.
+
+export const MAX_DECISION_IMAGES = 6;
+export const MAX_DECISION_IMAGE_BYTES = 10 * 2 ** 20;
+/** The extensions a decision image may have, lower case, without the dot. */
+export const DECISION_IMAGE_TYPES = ["png", "jpg", "jpeg", "gif", "webp"] as const;
+/** A decision image path's length cap (the review contract's). */
+export const MAX_DECISION_IMAGE_PATH_LENGTH = MAX_REVIEW_IMAGE_PATH_LENGTH;
+
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/** The pattern a decision image path on `project`'s item `item` must match (module section above). */
+export function decisionImagePathPattern(project: string, item: string): RegExp {
+  return new RegExp(
+    `^${escapeRegExp(project)}/${escapeRegExp(item)}/[A-Za-z0-9][A-Za-z0-9._-]{0,254}/[A-Za-z0-9][A-Za-z0-9._-]{0,254}\\.(?:${DECISION_IMAGE_TYPES.join("|")})$`,
+  );
+}
+
+/** Whether `value` is a decision image path for `project`'s item `item`. */
+export function isDecisionImagePath(value: unknown, project: string, item: string): value is string {
+  if (typeof value !== "string" || value.length > MAX_DECISION_IMAGE_PATH_LENGTH) return false;
+  const segments = value.split("/");
+  // `.`/`..` cannot match the segment rule (a letter or digit first); a project or item that is one would.
+  if (segments.some((s) => s === "." || s === "..")) return false;
+  return decisionImagePathPattern(project, item).test(value);
+}
+
+/** What follows a decision's comment text when it carries images: a blank line, `Images:`, one path per line; empty without images. */
+export function decisionCommentImagesBlock(paths: readonly string[]): string {
+  return paths.length === 0 ? "" : `\n\nImages:\n${paths.join("\n")}`;
+}
+
+/**
+ * How long a decision's message may be beside `paths`: the message cap less
+ * the images block, so the comment, prefix and block included, stays within
+ * MAX_REVIEW_COMMENT_LENGTH. Without images it is the message cap itself.
+ */
+export function decisionMessageBudget(paths: readonly string[]): number {
+  return MAX_REVIEW_DECISION_MESSAGE_LENGTH - decisionCommentImagesBlock(paths).length;
 }

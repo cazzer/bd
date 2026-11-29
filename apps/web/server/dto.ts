@@ -37,6 +37,7 @@ import {
   type BeadsProject,
   type BoardCard,
   type BoardItem,
+  type FoundNode,
   type ListedNode,
   type LookedUpNode,
   type Neighbor,
@@ -47,6 +48,7 @@ import {
   type ReviewImageAttachment,
   type ReviewMetadata,
   type ReviewSourceAttachment,
+  type ReviewVideoAttachment,
 } from "@breakdown/core";
 import { reviewImageUrl } from "./review-images.js";
 
@@ -54,6 +56,8 @@ export type RetrievedNodeDto = Omit<RetrievedNode, "updatedAt"> & { updatedAt: s
 export type LookedUpNodeDto = Omit<LookedUpNode, "createdAt" | "updatedAt"> & { createdAt: string; updatedAt: string; isEditable: boolean };
 export type RecentNodeDto = Omit<RecentNode, "updatedAt"> & { updatedAt: string; isEditable: boolean };
 export type NeighborDto = Neighbor & { isEditable: boolean };
+/** search-results-view: a `find` row — core already cut it to summary fields; only the date is rendered. No `isEditable`: a result row is never edited in place. */
+export type FoundNodeDto = Omit<FoundNode, "updatedAt"> & { updatedAt: string };
 /** node-views: a `list` row. Keeps core's per-row `cursor` — routers/read.ts's `list` needs the LAST KEPT row's cursor after the response budget has trimmed the page, and strips it from the wire shape itself. */
 export type ListedNodeDto = Omit<ListedNode, "createdAt" | "updatedAt"> & { createdAt: string; updatedAt: string; isEditable: boolean };
 
@@ -67,6 +71,10 @@ export function toLookedUpNodeDto(node: LookedUpNode): LookedUpNodeDto {
 
 export function toRecentNodeDto(node: RecentNode): RecentNodeDto {
   return { ...node, updatedAt: node.updatedAt.toISOString(), isEditable: isEditableSourceSystem(node.sourceSystem) };
+}
+
+export function toFoundNodeDto(node: FoundNode): FoundNodeDto {
+  return { ...node, updatedAt: node.updatedAt.toISOString() };
 }
 
 export function toListedNodeDto(node: ListedNode): ListedNodeDto {
@@ -108,12 +116,16 @@ export interface ReviewImageDto {
  * core (header), and so the question the drawer shows — and sends back as
  * `seen` with an option — is byte-for-byte the one the decision check
  * compares. Each image attachment carries its `name` and route `url`, as
- * `reviewImages` does. `legacy` says the review carries no card key at all
+ * `reviewImages` does; a video carries the same, and its poster's route URL
+ * as `posterUrl` (null without a poster, or outside the root). `legacy` says the review carries no card key at all
  * (`images` and `summary` only, as filed before cards), which the drawer
  * shows as it always has; it is decided here so the client never copies
  * the contract's key list.
  */
-export type ReviewCardAttachmentDto = (ReviewImageAttachment & { name: string; url: string | null }) | ReviewSourceAttachment;
+export type ReviewCardAttachmentDto =
+  | (ReviewImageAttachment & { name: string; url: string | null })
+  | (ReviewVideoAttachment & { name: string; url: string | null; posterUrl: string | null })
+  | ReviewSourceAttachment;
 export type ReviewCardDto = Omit<ReviewCard, "attachments"> & { attachments: ReviewCardAttachmentDto[]; legacy: boolean };
 
 /** The card keys of the review contract (reviews.ts), checked against its type. */
@@ -142,7 +154,18 @@ export function toBoardItemDto(item: BoardItem, reviewImageRoot: string = REVIEW
         ? null
         : {
             ...card,
-            attachments: card.attachments.map((a) => (a.kind === "image" ? { ...a, name: path.basename(a.path), url: reviewImageUrl(a.path, reviewImageRoot) } : a)),
+            attachments: card.attachments.map((a): ReviewCardAttachmentDto => {
+              if (a.kind === "image") return { ...a, name: path.basename(a.path), url: reviewImageUrl(a.path, reviewImageRoot) };
+              if (a.kind === "video") {
+                return {
+                  ...a,
+                  name: path.basename(a.path),
+                  url: reviewImageUrl(a.path, reviewImageRoot),
+                  posterUrl: a.poster === undefined ? null : reviewImageUrl(a.poster, reviewImageRoot),
+                };
+              }
+              return a;
+            }),
             legacy: CARD_KEYS.every((key) => review![key] === undefined),
           },
   };

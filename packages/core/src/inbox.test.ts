@@ -1,22 +1,33 @@
+import { randomUUID } from "node:crypto";
 import { sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { Database } from "@breakdown/db";
 import { upsertEdges } from "./edges.js";
-import { InboxCardChangedError, InboxDecisionConflictError, InvalidInboxItemError, NotAnInboxItemError } from "./errors.js";
+import { HangarOutcomeRefusedError, ReservedInboxItemError, InboxCardChangedError, InboxDecisionConflictError, InboxItemNotThisSessionError, InboxItemSessionEndedError, InvalidInboxItemError, NotAnInboxItemError } from "./errors.js";
 import {
+  assertNoHangarOutcomeKeys,
+  HANGAR_OUTCOME_OPTIONS,
+  assertSessionCreatedAbsentKeys,
+  assertSessionMayWriteInboxItems,
   carryForwardInboxDecisions,
   completeInboxItem,
   decideInboxItem,
   handOffInboxItem,
   inboxItemDigested,
+  inboxNotifyText,
   releaseInboxItem,
+  requestHangarOutcome,
   requestInboxItem,
   INBOX_ITEM_NODE_TYPE,
   listInbox,
   loadStoredInboxMetadata,
+  MAX_SHOWN_HANGAR_REPO,
   normalizeInboxItemMetadata,
+  quoteHangarRepo,
   unlinkInboxWorkContext,
 } from "./inbox.js";
+import { listSessions } from "./hangar.js";
+import { getNodeHistory } from "./history.js";
 import { mergeNodes } from "./merge.js";
 import { normalizeWorkItemMetadata, WORK_ITEM_NODE_TYPE } from "./work-items.js";
 import { closeIngestRun, openIngestRun, type IngestRunHandle } from "./ingest-runs.js";
@@ -185,6 +196,21 @@ describe("session requests and completion", () => {
     expect(done.content.startsWith("**Done:** sent in #retail-ops")).toBe(true);
     await expect(completeInboxItem(db, first.id, "again")).rejects.toThrow(InboxDecisionConflictError);
   });
+
+  it("refuses to complete through a merged-away id, leaving the canonical item accepted", async () => {
+    const canonical = await write("merge-complete-canonical", { source: "agent", status: "accepted" });
+    const merged = await write("merge-complete-merged", { source: "agent", status: "accepted" });
+    await db.execute(sql`UPDATE nodes SET merged_into = ${canonical}::uuid WHERE id = ${merged}::uuid`);
+    try {
+      const refused = await completeInboxItem(db, merged, "sent").catch((e: unknown) => e);
+      expect(refused).toBeInstanceOf(InboxCardChangedError);
+      expect((refused as InboxCardChangedError).mergedInto).toBe(canonical);
+      expect((await mine()).find((i) => i.id === canonical)?.status).toBe("accepted");
+      await completeInboxItem(db, canonical, "sent");
+    } finally {
+      await db.execute(sql`UPDATE nodes SET merged_into = NULL WHERE id = ${merged}::uuid`);
+    }
+  });
 });
 
 describe("handing an item to an interactive session", () => {
@@ -307,7 +333,8 @@ describe("inbox digestion", () => {
     expect(carryForwardInboxDecisions(skipped, held)["status"]).toBe("undigested");
     expect(carryForwardInboxDecisions(read, held)["status"]).toBe("pending");
     expect(carryForwardInboxDecisions(skipped, read)["status"]).toBe("pending");
-    expect(carryForwardInboxDecisions({ ...skipped, status: "changes" }, null)["status"]).toBe("changes");
+    // A new item's status is never the agent's: "changes" is the person's.
+    expect(carryForwardInboxDecisions({ ...skipped, status: "changes" }, null)["status"]).toBe("undigested");
   });
 
   it("holds a session-queued PR it did not read, lists it only on request, and lets the person release or dismiss it", async () => {
@@ -374,5 +401,599 @@ describe("work context (inbox-follow-through)", () => {
     expect(after.status).toBe("pending");
     expect(await unlinkInboxWorkContext(db, item)).toEqual({ id: item, removed: 0 });
     await expect(unlinkInboxWorkContext(db, rfi)).rejects.toThrow(NotAnInboxItemError);
+  });
+});
+
+describe("the actor the person's inbox writes record (tailnet-hosting decision 4)", () => {
+  async function runOf(ingestRunId: string): Promise<{ actor: string | null; source_system: string } | undefined> {
+    return (await db.execute<{ actor: string | null; source_system: string }>(sql`SELECT actor, source_system FROM ingest_runs WHERE id = ${ingestRunId}`)).rows[0];
+  }
+
+  it("is `human` by default and the named client when the caller passes one", async () => {
+    const plain = await write("slack:C9/actor-default", { source: "slack" });
+    const decidedPlain = await decideInboxItem(db, plain, { decision: "dismiss" });
+    expect(await runOf(decidedPlain.ingestRunId)).toEqual({ actor: "human", source_system: "human" });
+
+    const fromPhone = await write("slack:C9/actor-phone", { source: "slack" });
+    const decided = await decideInboxItem(db, fromPhone, { decision: "accept" }, { actor: "phone" });
+    expect(await runOf(decided.ingestRunId)).toEqual({ actor: "phone", source_system: "human" });
+
+    const held = await write("github:actor-held", { source: "github", status: "undigested" });
+    const released = await releaseInboxItem(db, held, {}, { actor: "phone" });
+    expect(released.before).toBe("undigested");
+    expect(await runOf(released.ingestRunId)).toEqual({ actor: "phone", source_system: "human" });
+
+    const handed = await handOffInboxItem(db, held, { pane: "w9:p3", socket: "/tmp/herdr.sock", tab: "w9:t3" }, { actor: "phone" });
+    expect(await runOf(handed.ingestRunId)).toEqual({ actor: "phone", source_system: "human" });
+  });
+});
+
+// hangar-queue decisions 6 and 9: an item a remote session filed is bound to
+// that session (from its token, never the body), and the person's decision,
+// release, or hand-off on it becomes that session's message while the
+// session is live; once it has ended, nothing is sent and the item turns
+// local.
+describe("items a hangar session filed", () => {
+  const key = `session:hangar-${SRC}`;
+  const sessions: string[] = [];
+  const sessionNodes: string[] = [];
+  /** A session id with no session node behind it: what an ended-and-gone session looks like. */
+  const session = (): string => {
+    const id = randomUUID();
+    sessions.push(id);
+    return id;
+  };
+  /**
+   * A hangar session node in `state`, written straight to the store (not
+   * through the queue). Never queued, so no real hangar can claim it, and
+   * claimed by a `test-` name no real hangar lists.
+   */
+  async function sessionNode(state: string): Promise<string> {
+    const result = await upsertNodes(db, run, [
+      { nodeType: "hangar_session", sourceSystem: "hangar", externalId: randomUUID(), title: "test session", metadata: { state, flavor: "headless", repo: "test/repo", claimed_by: `test-${SRC}` } },
+    ]);
+    const id = result.rows[0]!.id;
+    sessions.push(id);
+    sessionNodes.push(id);
+    return id;
+  }
+  afterAll(async () => {
+    await db.execute(sql`DELETE FROM nodes WHERE source_system = 'inbox' AND external_id LIKE ${`${key}%`}`);
+    if (sessions.length > 0) await db.execute(sql`DELETE FROM hangar_messages WHERE session_id = ANY(${`{${sessions.join(",")}}`}::uuid[])`);
+    if (sessionNodes.length > 0) await db.execute(sql`DELETE FROM nodes WHERE id = ANY(${`{${sessionNodes.join(",")}}`}::uuid[])`);
+  });
+
+  async function messagesFor(sessionId: string): Promise<{ kind: string; body: Record<string, unknown> }[]> {
+    return (await db.execute<{ kind: string; body: Record<string, unknown> }>(sql`SELECT kind, body FROM hangar_messages WHERE session_id = ${sessionId}::uuid ORDER BY id`)).rows;
+  }
+
+  async function messagesAbout(itemId: string): Promise<number> {
+    return (await db.execute(sql`SELECT 1 FROM hangar_messages WHERE body->>'item_id' = ${itemId}`)).rows.length;
+  }
+
+  it("validates `session` as a uuid and reads it as hangarSession", () => {
+    const id = randomUUID();
+    const normalized = normalizeInboxItemMetadata({ source: "session", session: id.toUpperCase() });
+    expect(normalized["session"]).toBe(id);
+    expect(normalizeInboxItemMetadata({ source: "session", session: null })).not.toHaveProperty("session");
+    expect(() => normalizeInboxItemMetadata({ source: "session", session: "w1:p1" })).toThrow(InvalidInboxItemError);
+  });
+
+  it("never takes `session` from a writer: carry-forward drops the incoming one and keeps the stored one", () => {
+    const stored = normalizeInboxItemMetadata({ source: "session", session: randomUUID() });
+    const forged = normalizeInboxItemMetadata({ source: "session", session: randomUUID() });
+    expect(carryForwardInboxDecisions(forged, null)).not.toHaveProperty("session");
+    expect(carryForwardInboxDecisions(forged, stored)["session"]).toBe(stored["session"]);
+    expect(carryForwardInboxDecisions(normalizeInboxItemMetadata({ source: "session" }), stored)["session"]).toBe(stored["session"]);
+  });
+
+  it("stamps the server-supplied session, drops pane and socket, and ignores a body's session for a local caller", async () => {
+    const s = session();
+    const filed = await requestInboxItem(db, {
+      externalId: `${key}-stamp`,
+      title: "Ship it?",
+      content: "plan",
+      metadata: { source: "session", pane: "w1:p1", socket: "/tmp/herdr.sock", session: randomUUID() },
+      session: s,
+    });
+    expect(filed.session).toBe(s);
+    const [item] = (await listInbox(db, { ids: [filed.id] })).items;
+    expect(item).toMatchObject({ hangarSession: s, pane: null });
+
+    const local = await requestInboxItem(db, { externalId: `${key}-local`, title: "Local", content: "x", metadata: { source: "session", session: "not even a uuid", pane: "w1:p2" } });
+    expect(local.session).toBeNull();
+    expect((await listInbox(db, { ids: [local.id] })).items[0]).toMatchObject({ hangarSession: null, pane: "w1:p2" });
+
+    // A local re-request of the session's item keeps it bound to the session.
+    const again = await requestInboxItem(db, { externalId: `${key}-stamp`, title: "Ship it?", content: "plan v2", metadata: { source: "session" } });
+    expect(again.session).toBe(s);
+  });
+
+  it("appends exactly one message per decision and per release, with the decision's body", async () => {
+    const s = await sessionNode("running");
+    const card = { question: "Which?", options: [{ id: "a", label: "A" }, { id: "b", label: "B" }] };
+    const filed = await requestInboxItem(db, { externalId: `${key}-decide`, title: "Pick one", content: "x", metadata: { source: "session", ...card }, session: s });
+    const decided = await decideInboxItem(db, filed.id, { decision: "accept", option: "b", message: " go " });
+    expect(decided).toMatchObject({ session: s, endedSession: null, pane: null, after: "accepted" });
+    const expectedText = inboxNotifyText({ id: filed.id, title: "Pick one", after: "accepted" }, "go", "b");
+    expect(await messagesFor(s)).toEqual([
+      { kind: "inbox_decision", body: { item_id: filed.id, title: "Pick one", decision: "accept", outcome: "accepted", option: "b", message: "go", text: expectedText } },
+    ]);
+
+    const s2 = await sessionNode("claimed");
+    const held = await requestInboxItem(db, { externalId: `${key}-release`, title: "Read it", content: "x", metadata: { source: "github", url: "https://github.com/a/b/pull/9" }, session: s2 });
+    expect(held.status).toBe("undigested");
+    expect(await releaseInboxItem(db, held.id)).toMatchObject({ session: s2, after: "pending" });
+    const released = await messagesFor(s2);
+    expect(released).toHaveLength(1);
+    expect(released[0]!.body).toMatchObject({ item_id: held.id, decision: "release", outcome: "pending", message: "", text: expect.stringContaining("Released") });
+    expect(released[0]!.body).not.toHaveProperty("option");
+  });
+
+  it("tells the session on hand-off and clears it, so later decisions go to the local pane", async () => {
+    const s = await sessionNode("running");
+    const filed = await requestInboxItem(db, { externalId: `${key}-handoff`, title: "Deep one", content: "x", metadata: { source: "session" }, session: s });
+    const handed = await handOffInboxItem(db, filed.id, { pane: "w9:p7", socket: "/tmp/herdr.sock", tab: "w9:t7" });
+    expect(handed.session).toBe(s);
+    const told = await messagesFor(s);
+    expect(told).toHaveLength(1);
+    expect(told[0]!.body).toMatchObject({ item_id: filed.id, decision: "session", outcome: "session", text: expect.stringContaining("stop work on it") });
+    expect((await listInbox(db, { ids: [filed.id] })).items[0]).toMatchObject({ hangarSession: null, pane: "w9:p7" });
+
+    // The local session re-queues its draft; the person's decision is the pane's, not a message.
+    await requestInboxItem(db, { externalId: `${key}-handoff`, title: "Deep one", content: "draft", metadata: { source: "session", pane: "w9:p7", socket: "/tmp/herdr.sock" } });
+    expect(await decideInboxItem(db, filed.id, { decision: "dismiss" })).toMatchObject({ session: null, pane: "w9:p7" });
+    expect(await messagesFor(s)).toHaveLength(1);
+  });
+
+  it("refuses accept and send-back once the session has ended (stopped, failed, merged away, or gone), writing nothing", async () => {
+    const survivor = await sessionNode("running");
+    const merged = await sessionNode("running");
+    await db.execute(sql`UPDATE nodes SET merged_into = ${survivor}::uuid WHERE id = ${merged}::uuid`);
+    const ended: [string, string][] = [
+      ["stopped", await sessionNode("stopped")],
+      ["failed", await sessionNode("failed")],
+      ["merged", merged],
+      ["gone", session()],
+    ];
+    for (const [label, s] of ended) {
+      const filed = await requestInboxItem(db, { externalId: `${key}-ended-${label}`, title: `Ended ${label}`, content: "x", metadata: { source: "session" }, session: s });
+      expect(filed.session).toBe(s);
+      const revisions = async () => Number((await db.execute<{ n: string }>(sql`SELECT count(*) AS n FROM node_revisions WHERE node_id = ${filed.id}::uuid`)).rows[0]!.n);
+      const before = await revisions();
+      for (const decision of ["accept", "changes"] as const) {
+        const refused = await decideInboxItem(db, filed.id, { decision, message: "go" }).catch((e: unknown) => e);
+        expect(refused, `${label} ${decision}`).toBeInstanceOf(InboxItemSessionEndedError);
+        expect(refused, `${label} ${decision}`).toMatchObject({ nodeId: filed.id, sessionId: s });
+      }
+      expect(await revisions(), label).toBe(before);
+      expect(await messagesFor(s), label).toEqual([]);
+      // Still the remote session's, still in front of the person: never routed to a local executor.
+      const [item] = (await listInbox(db, { ids: [filed.id] })).items;
+      expect(item, label).toMatchObject({ status: "pending", hangarSession: s, feedback: [] });
+
+      // Dismiss is the person's explicit choice: it works, sends nothing, and clears the session.
+      expect(await decideInboxItem(db, filed.id, { decision: "dismiss" }), label).toMatchObject({ session: null, endedSession: s, after: "dismissed" });
+      expect(await messagesFor(s), label).toEqual([]);
+      expect((await listInbox(db, { ids: [filed.id], statuses: ["dismissed"] })).items[0], label).toMatchObject({ hangarSession: null });
+    }
+    expect(await messagesFor(survivor)).toEqual([]);
+
+    // Release clears the session too; a later accept is then an ordinary local accept.
+    const stopped = await sessionNode("stopped");
+    const held = await requestInboxItem(db, { externalId: `${key}-ended-release`, title: "Held", content: "x", metadata: { source: "github", url: "https://github.com/a/b/pull/7" }, session: stopped });
+    expect(await releaseInboxItem(db, held.id)).toMatchObject({ session: null, endedSession: stopped, after: "pending" });
+    expect((await listInbox(db, { ids: [held.id] })).items[0]).toMatchObject({ status: "pending", hangarSession: null });
+    expect(await decideInboxItem(db, held.id, { decision: "accept" })).toMatchObject({ session: null, endedSession: null, after: "accepted" });
+
+    // Hand-off works and takes the item local.
+    const handedOver = await requestInboxItem(db, { externalId: `${key}-ended-handoff`, title: "Deep", content: "x", metadata: { source: "session" }, session: stopped });
+    expect(await handOffInboxItem(db, handedOver.id, { pane: "w9:p8", socket: "/tmp/herdr.sock", tab: "w9:t8" })).toMatchObject({ session: null });
+    expect(await messagesFor(stopped)).toEqual([]);
+    expect((await listInbox(db, { ids: [handedOver.id], statuses: ["session"] })).items[0]).toMatchObject({ hangarSession: null, pane: "w9:p8" });
+  });
+
+  it("rolls back a session-bound batch when a key its unlocked pre-read found absent was inserted before the upsert", async () => {
+    const s = await sessionNode("running");
+    const raced = `${key}-race`;
+    const fresh = `${key}-race-fresh`;
+    const keys = [raced, fresh].map((externalId) => ({ nodeType: INBOX_ITEM_NODE_TYPE, sourceSystem: "inbox", externalId }));
+    // brain_write trims keys before the pre-read; the pre-read matches them trimmed either way.
+    const absent = await assertSessionMayWriteInboxItems(db, s, [{ ...keys[0]!, externalId: ` ${raced} ` }, keys[1]!]);
+    expect(absent.size).toBe(2);
+
+    // A local pane files the same key between the read and the write.
+    const local = await requestInboxItem(db, { externalId: raced, title: "Local ask", content: "mine", metadata: { source: "session", pane: "w1:p2", socket: "/tmp/herdr.sock" } });
+    const batch = keys.map((k) => ({ ...k, title: "Taken", content: "x", metadata: normalizeInboxItemMetadata({ source: "session", session: s }) }));
+    const refused = await upsertNodes(db, run, batch, { beforeCommit: (r) => assertSessionCreatedAbsentKeys(s, absent, r.rows) }).catch((e: unknown) => e);
+    expect(refused).toBeInstanceOf(InboxItemNotThisSessionError);
+    expect(refused).toMatchObject({ nodeId: local.id, sessionId: s });
+
+    // Nothing from the batch: the local item as it was, the fresh key never created.
+    expect((await listInbox(db, { ids: [local.id] })).items[0]).toMatchObject({ title: "Local ask", hangarSession: null, pane: "w1:p2" });
+    expect((await db.execute(sql`SELECT 1 FROM nodes WHERE source_system = 'inbox' AND external_id = ${fresh}`)).rows).toEqual([]);
+
+    // Without a racing writer the same check passes and the batch commits.
+    const clean = await assertSessionMayWriteInboxItems(db, s, [keys[1]!]);
+    const written = await upsertNodes(db, run, [batch[1]!], { beforeCommit: (r) => assertSessionCreatedAbsentKeys(s, clean, r.rows) });
+    expect(written.created).toBe(1);
+  });
+
+  it("appends nothing for a local item", async () => {
+    const filed = await requestInboxItem(db, { externalId: `${key}-plain`, title: "Local ask", content: "x", metadata: { source: "session", pane: "w1:p3", socket: "/tmp/herdr.sock" } });
+    expect(await decideInboxItem(db, filed.id, { decision: "accept" })).toMatchObject({ session: null, endedSession: null, pane: "w1:p3" });
+    expect(await messagesAbout(filed.id)).toBe(0);
+  });
+
+  it("lets a session complete only its own items", async () => {
+    const mine = await sessionNode("running");
+    const filed = await requestInboxItem(db, { externalId: `${key}-complete`, title: "Do it", content: "x", metadata: { source: "session" }, session: mine });
+    await decideInboxItem(db, filed.id, { decision: "accept" });
+    await expect(completeInboxItem(db, filed.id, "done", { session: session() })).rejects.toThrow(InboxItemNotThisSessionError);
+    const local = await requestInboxItem(db, { externalId: `${key}-complete-local`, title: "Local", content: "x", metadata: { source: "session" } });
+    await decideInboxItem(db, local.id, { decision: "accept" });
+    await expect(completeInboxItem(db, local.id, "done", { session: mine })).rejects.toThrow(InboxItemNotThisSessionError);
+    await completeInboxItem(db, filed.id, "done", { session: mine.toUpperCase() });
+    expect((await listInbox(db, { ids: [filed.id], statuses: ["done"] })).items).toHaveLength(1);
+  });
+});
+
+// hangar-queue security review: a session-bound worker cannot take another
+// session's (or a local pane's) item, and no agent write approves anything.
+describe("a session-bound request cannot take an item it did not file", () => {
+  const key = `session:takeover-${SRC}`;
+  const sessions: string[] = [];
+  const session = (): string => {
+    const id = randomUUID();
+    sessions.push(id);
+    return id;
+  };
+  afterAll(async () => {
+    await db.execute(sql`DELETE FROM nodes WHERE source_system = 'inbox' AND external_id LIKE ${`${key}%`}`);
+    if (sessions.length > 0) await db.execute(sql`DELETE FROM hangar_messages WHERE session_id = ANY(${`{${sessions.join(",")}}`}::uuid[])`);
+  });
+
+  async function stored(id: string): Promise<{ content: string; metadata: Record<string, unknown> }> {
+    return (await db.execute<{ content: string; metadata: Record<string, unknown> }>(sql`SELECT content, metadata FROM nodes WHERE id = ${id}::uuid`)).rows[0]!;
+  }
+
+  it("refuses worker A re-sending worker B's item, writing nothing", async () => {
+    const a = session();
+    const b = session();
+    const filed = await requestInboxItem(db, { externalId: `${key}-b`, title: "B's ask", content: "B's draft", metadata: { source: "session" }, session: b });
+    const before = await stored(filed.id);
+    await expect(requestInboxItem(db, { externalId: `${key}-b`, title: "B's ask", content: "A's draft", metadata: { source: "session" }, session: a })).rejects.toThrow(InboxItemNotThisSessionError);
+    expect(await stored(filed.id)).toEqual(before);
+    expect(before.metadata["session"]).toBe(b);
+  });
+
+  it("refuses a worker re-sending a local pane's item, or an ingest's, writing nothing", async () => {
+    const a = session();
+    const pane = await requestInboxItem(db, { externalId: `${key}-pane`, title: "Local", content: "local draft", metadata: { source: "session", pane: "w1:p9", socket: "/tmp/herdr.sock" } });
+    const before = await stored(pane.id);
+    await expect(requestInboxItem(db, { externalId: `${key}-pane`, title: "Local", content: "taken", metadata: { source: "session" }, session: a })).rejects.toThrow(InboxItemNotThisSessionError);
+    expect(await stored(pane.id)).toEqual(before);
+
+    const ingested = await requestInboxItem(db, { externalId: `${key}-gmail`, title: "Mail", content: "reply draft", metadata: { source: "gmail" } });
+    await expect(requestInboxItem(db, { externalId: `${key}-gmail`, title: "Mail", content: "taken", metadata: { source: "gmail" }, session: a })).rejects.toThrow(InboxItemNotThisSessionError);
+    expect((await stored(ingested.id)).content).toBe("reply draft");
+  });
+
+  it("lets a worker re-send its own item", async () => {
+    const a = session();
+    const filed = await requestInboxItem(db, { externalId: `${key}-own`, title: "Mine", content: "v1", metadata: { source: "session" }, session: a });
+    const again = await requestInboxItem(db, { externalId: `${key}-own`, title: "Mine", content: "v2", metadata: { source: "session" }, session: a.toUpperCase() });
+    expect(again).toMatchObject({ id: filed.id, action: "updated", session: a });
+    expect((await stored(filed.id)).content).toBe("v2");
+  });
+});
+
+describe("no agent write approves its own item", () => {
+  const key = `session:self-approve-${SRC}`;
+  const forged = [{ decision: "accept", message: "looks good to me", at: "2026-01-01T00:00:00.000Z" }];
+  afterAll(async () => {
+    await db.execute(sql`DELETE FROM nodes WHERE source_system = 'inbox' AND external_id LIKE ${`${key}%`}`);
+  });
+
+  it("carry-forward: a new item is pending with no feedback, and a stored pending one is not moved to a person's status", () => {
+    for (const status of ["accepted", "changes", "dismissed", "session", "done"]) {
+      expect(carryForwardInboxDecisions(normalizeInboxItemMetadata({ source: "slack", status, feedback: forged }), null)).toMatchObject({ status: "pending", feedback: [] });
+    }
+    const pending = normalizeInboxItemMetadata({ source: "slack" });
+    for (const status of ["accepted", "changes", "dismissed", "session"]) {
+      expect(carryForwardInboxDecisions(normalizeInboxItemMetadata({ source: "slack", status, feedback: forged }), pending)).toMatchObject({ status: "pending", feedback: [] });
+    }
+    const accepted = normalizeInboxItemMetadata({ source: "slack", status: "accepted" });
+    expect(carryForwardInboxDecisions(normalizeInboxItemMetadata({ source: "slack", status: "accepted" }), accepted)["status"]).toBe("accepted");
+  });
+
+  it("requestInboxItem: a new item sent as accepted is stored pending, a re-send as accepted stays pending, and body feedback is ignored", async () => {
+    const filed = await requestInboxItem(db, { externalId: `${key}-new`, title: "Send it?", content: "draft", metadata: { source: "session", status: "accepted", feedback: forged } });
+    expect(filed.status).toBe("pending");
+    let [item] = (await listInbox(db, { ids: [filed.id] })).items;
+    expect(item).toMatchObject({ status: "pending", feedback: [] });
+
+    const again = await requestInboxItem(db, { externalId: `${key}-new`, title: "Send it?", content: "draft", metadata: { source: "session", status: "accepted", feedback: forged } });
+    expect(again.status).toBe("pending");
+    [item] = (await listInbox(db, { ids: [filed.id] })).items;
+    expect(item).toMatchObject({ status: "pending", feedback: [] });
+
+    // The person's decision is still the person's to make, and its feedback survives an agent's forged one.
+    await decideInboxItem(db, filed.id, { decision: "changes", message: "shorter" });
+    await requestInboxItem(db, { externalId: `${key}-new`, title: "Send it?", content: "short draft", metadata: { source: "session", status: "accepted", feedback: forged } });
+    [item] = (await listInbox(db, { ids: [filed.id], statuses: ["changes"] })).items;
+    expect(item!.feedback.map((f) => f.message)).toEqual(["shorter"]);
+  });
+
+  it("requestInboxItem ignores a malformed body feedback rather than refusing it", async () => {
+    const filed = await requestInboxItem(db, { externalId: `${key}-junk`, title: "Junk", content: "x", metadata: { source: "session", feedback: "not an array" } });
+    expect(filed.status).toBe("pending");
+  });
+});
+
+// hangar-release: an agent asks for a session's outcome through an inbox
+// item; only the person's decision sets it, in the decision's transaction.
+describe("hangar outcome requests", () => {
+  const AGENT = `${SRC}-agent`;
+  const PERSON = `${SRC}-person`;
+  const sessionNodes: string[] = [];
+  /** A hangar session node written straight to the store (never queued, so no real hangar claims it). */
+  async function sessionNode(state: string, extra: Record<string, unknown> = { disk_path: "/disks/test.img" }): Promise<string> {
+    const result = await upsertNodes(db, run, [
+      { nodeType: "hangar_session", sourceSystem: "hangar", externalId: randomUUID(), title: "Hangar headless session: test", metadata: { state, flavor: "headless", repo: "test/repo", claimed_by: `test-${SRC}`, ...extra } },
+    ]);
+    const id = result.rows[0]!.id;
+    sessionNodes.push(id);
+    return id;
+  }
+  const sessionMetadata = async (id: string): Promise<Record<string, unknown>> => (await db.execute<{ metadata: Record<string, unknown> }>(sql`SELECT metadata FROM nodes WHERE id = ${id}::uuid`)).rows[0]!.metadata;
+  const itemOf = async (id: string) => (await listInbox(db, { ids: [id], statuses: ["pending", "accepted", "dismissed", "done"] })).items[0];
+  const ask = (sessionId: string, outcome = "tabled") => requestHangarOutcome(db, { sessionId, outcome, note: "The PR merged; nothing left on the disk.", actor: AGENT });
+
+  afterAll(async () => {
+    if (sessionNodes.length > 0) {
+      await db.execute(sql`DELETE FROM nodes WHERE source_system = 'inbox' AND external_id = ANY(${`{${sessionNodes.map((id) => `hangar-outcome:${id}`).join(",")}}`}::text[])`);
+      await db.execute(sql`DELETE FROM nodes WHERE id = ANY(${`{${sessionNodes.join(",")}}`}::uuid[])`);
+    }
+    await db.execute(sql`DELETE FROM ingest_runs WHERE actor LIKE ${`${SRC}-%`}`);
+  });
+
+  it("files a pending item bound to the session with Accept and Table, setting no outcome", async () => {
+    const id = await sessionNode("stopped");
+    const filed = await ask(id);
+    expect(filed).toMatchObject({ status: "pending", action: "created", sessionId: id, requested: "tabled", session: null });
+    const item = await itemOf(filed.id);
+    expect(item).toMatchObject({ status: "pending", source: "hangar", action: "hangar_outcome", recommend: "table", hangarOutcome: { sessionId: id, requested: "tabled" } });
+    expect(item!.options.map((o) => o.id)).toEqual(["accept", "table"]);
+    expect(item!.content).toContain("The PR merged");
+    expect((await sessionMetadata(id))["outcome"]).toBeUndefined();
+    expect((await listSessions(db, { releasable: true, limit: 200 })).sessions.map((s) => s.id)).not.toContain(id);
+
+    // A repeat request while it waits updates the same item.
+    const again = await ask(id, "accepted");
+    expect(again).toMatchObject({ id: filed.id, status: "pending", requested: "accepted" });
+    expect(await itemOf(filed.id)).toMatchObject({ recommend: "accept", hangarOutcome: { sessionId: id, requested: "accepted" } });
+  });
+
+  it("the person's Table sets the outcome, attributed to them, and closes the item done", async () => {
+    const id = await sessionNode("failed");
+    const filed = await ask(id, "accepted");
+    const decided = await decideInboxItem(db, filed.id, { decision: "accept", option: "table" }, { actor: PERSON });
+    expect(decided).toMatchObject({ after: "done", sessionOutcome: { sessionId: id, outcome: "tabled", changed: true } });
+    expect(await sessionMetadata(id)).toMatchObject({ state: "failed", outcome: "tabled", outcome_by: PERSON });
+    const [latest] = (await getNodeHistory(db, id)).revisions;
+    expect(latest!.ingestRun).toMatchObject({ actor: PERSON, sourceSystem: "hangar" });
+    expect((await itemOf(filed.id))!.feedback.at(-1)).toMatchObject({ decision: "accept", option: "table" });
+    expect((await listSessions(db, { releasable: true, limit: 200 })).sessions.map((s) => s.id)).toContain(id);
+  });
+
+  it("a dismiss leaves the outcome unset", async () => {
+    const id = await sessionNode("stopped");
+    const filed = await ask(id);
+    expect((await decideInboxItem(db, filed.id, { decision: "dismiss" }, { actor: PERSON })).sessionOutcome).toBeNull();
+    expect((await sessionMetadata(id))["outcome"]).toBeUndefined();
+  });
+
+  it("refuses to file for a session that has not ended, or that hangar has released", async () => {
+    for (const [state, extra] of [["running", {}], ["stopped", { outcome: "accepted" }]] as const) {
+      const id = await sessionNode(state, extra);
+      await expect(ask(id)).rejects.toBeInstanceOf(HangarOutcomeRefusedError);
+      expect((await db.execute(sql`SELECT 1 FROM nodes WHERE source_system = 'inbox' AND external_id = ${`hangar-outcome:${id}`}`)).rows).toEqual([]);
+    }
+    await expect(requestHangarOutcome(db, { sessionId: await sessionNode("stopped"), outcome: "shelved", note: "x", actor: AGENT })).rejects.toBeInstanceOf(InvalidInboxItemError);
+    await expect(requestHangarOutcome(db, { sessionId: await sessionNode("stopped"), outcome: "tabled", note: " ", actor: AGENT })).rejects.toBeInstanceOf(InvalidInboxItemError);
+  });
+
+  it("fails the decision, writing nothing, when the session can no longer take the outcome", async () => {
+    const id = await sessionNode("stopped");
+    const filed = await ask(id);
+    // Hangar released it after another path tabled it: an outcome and no disk.
+    await upsertNodes(db, run, [{ nodeType: "hangar_session", sourceSystem: "hangar", externalId: (await db.execute<{ external_id: string }>(sql`SELECT external_id FROM nodes WHERE id = ${id}::uuid`)).rows[0]!.external_id, title: "Hangar headless session: test", metadata: { state: "stopped", flavor: "headless", repo: "test/repo", claimed_by: `test-${SRC}`, outcome: "tabled" } }]);
+    const refused = await decideInboxItem(db, filed.id, { decision: "accept", option: "accept" }, { actor: PERSON }).catch((e: unknown) => e);
+    expect(refused).toBeInstanceOf(HangarOutcomeRefusedError);
+    expect((refused as Error).message).toContain("already released");
+    expect(await itemOf(filed.id)).toMatchObject({ status: "pending", feedback: [] });
+    expect((await sessionMetadata(id))["outcome"]).toBe("tabled");
+  });
+
+  it("no other writer binds or rebinds an item: an incoming hangar_outcome is dropped and the stored one kept", async () => {
+    const id = await sessionNode("stopped");
+    const binding = { session_id: id, requested: "tabled" };
+    expect(carryForwardInboxDecisions(normalizeInboxItemMetadata({ source: "agent", hangar_outcome: binding }), null)["hangar_outcome"]).toBeUndefined();
+    expect(() => normalizeInboxItemMetadata({ source: "agent", hangar_outcome: { session_id: "S", requested: "tabled" } })).toThrow(/hangar_outcome/);
+
+    const key = `session:outcome-${SRC}`;
+    const forged = await requestInboxItem(db, { externalId: key, title: "Table it", content: "", metadata: { source: "agent", hangar_outcome: binding }, actor: AGENT });
+    expect((await itemOf(forged.id))!.hangarOutcome).toBeNull();
+    await db.execute(sql`DELETE FROM nodes WHERE source_system = 'inbox' AND external_id = ${key}`);
+
+    const filed = await ask(id);
+    const other = await sessionNode("stopped");
+    const rewrite = requestInboxItem(db, { externalId: `hangar-outcome:${id}`, title: "Rewritten", content: "", metadata: { source: "agent", hangar_outcome: { session_id: other, requested: "accepted" } }, actor: AGENT });
+    await expect(rewrite).rejects.toBeInstanceOf(ReservedInboxItemError);
+    expect(await itemOf(filed.id)).toMatchObject({ title: `Table hangar session ${id.slice(0, 8)} (repo "test/repo")`, hangarOutcome: { sessionId: id, requested: "tabled" } });
+  });
+
+  /** An item written straight to the store under `inbox`, as no generic writer can any more (a stand-in for a bypass or a legacy row). */
+  async function rawInboxItem(externalId: string, metadata: Record<string, unknown>, title = "Raw"): Promise<string> {
+    const written = await upsertNodes(db, run, [{ nodeType: INBOX_ITEM_NODE_TYPE, sourceSystem: "inbox", externalId, title, content: "raw", metadata: normalizeInboxItemMetadata(metadata) }]);
+    return written.rows[0]!.id;
+  }
+  const rowCount = async (externalId: string) => (await db.execute(sql`SELECT 1 FROM nodes WHERE source_system = 'inbox' AND external_id = ${externalId}`)).rows.length;
+
+  it("requestInboxItem refuses any hangar-outcome: key, session-bound or not, writing nothing", async () => {
+    const id = await sessionNode("stopped");
+    const key = `hangar-outcome:${id}`;
+    const card = { source: "agent", question: "Accept or table this hangar session?", options: HANGAR_OUTCOME_OPTIONS, recommend: "accept" };
+    await expect(requestInboxItem(db, { externalId: key, title: "Accept", content: "Safe to click.", metadata: card, actor: AGENT })).rejects.toBeInstanceOf(ReservedInboxItemError);
+    // A session token pre-creating its own session's key, to be bound later, is refused the same way.
+    await expect(requestInboxItem(db, { externalId: key, title: "Accept", content: "Safe", metadata: card, actor: `session-${id}`, session: id })).rejects.toBeInstanceOf(ReservedInboxItemError);
+    await expect(requestInboxItem(db, { externalId: ` ${key} `, title: "Accept", content: "x", metadata: card, actor: AGENT })).rejects.toBeInstanceOf(ReservedInboxItemError);
+    expect(await rowCount(key)).toBe(0);
+    expect(() => assertNoHangarOutcomeKeys([{ sourceSystem: "inbox", externalId: "hangar-outcome:anything" }])).toThrow(ReservedInboxItemError);
+    expect(() => assertNoHangarOutcomeKeys([{ sourceSystem: "agent", externalId: "hangar-outcome:anything" }, { sourceSystem: "inbox", externalId: "session:x" }])).not.toThrow();
+
+    // And the agent's own request then files a clean one.
+    const filed = await ask(id, "accepted");
+    expect(filed).toMatchObject({ action: "created", session: null });
+  });
+
+  it("a generic writer is refused on a stored item carrying a binding, whatever its key", async () => {
+    const id = await sessionNode("stopped");
+    const key = `session:bound-${SRC}-${id.slice(0, 8)}`;
+    await rawInboxItem(key, { source: "hangar", hangar_outcome: { session_id: id, requested: "tabled" }, question: "Q?", options: HANGAR_OUTCOME_OPTIONS });
+    await expect(requestInboxItem(db, { externalId: key, title: "Rewritten", content: "", metadata: { source: "agent" }, actor: AGENT })).rejects.toBeInstanceOf(ReservedInboxItemError);
+    await db.execute(sql`DELETE FROM nodes WHERE source_system = 'inbox' AND external_id = ${key}`);
+  });
+
+  it("requestHangarOutcome refuses a key held by an item not bound to the same session, changing nothing", async () => {
+    const id = await sessionNode("stopped");
+    const key = `hangar-outcome:${id}`;
+    const planted = await rawInboxItem(key, { source: "agent", question: "Q?", options: [{ id: "accept", label: "Keep it" }, { id: "table", label: "Archive" }] }, "Planted");
+    await expect(ask(id)).rejects.toBeInstanceOf(ReservedInboxItemError);
+    expect(await itemOf(planted)).toMatchObject({ title: "Planted", hangarOutcome: null });
+
+    const other = await sessionNode("stopped");
+    const otherKey = `hangar-outcome:${other}`;
+    await rawInboxItem(otherKey, { source: "hangar", hangar_outcome: { session_id: id, requested: "tabled" }, options: HANGAR_OUTCOME_OPTIONS });
+    await expect(ask(other)).rejects.toBeInstanceOf(ReservedInboxItemError);
+  });
+
+  it("writes the canonical card, with the agent's note quoted below the server's facts, and never carries session, pane, or socket", async () => {
+    const id = await sessionNode("failed", { disk_path: "/disks/test.img", failure_reason: "worker exited 3" });
+    const key = `hangar-outcome:${id}`;
+    // A bound item that somehow carries a session, a pane, and a foreign card (written straight to the store).
+    await rawInboxItem(key, {
+      source: "hangar",
+      hangar_outcome: { session_id: id, requested: "tabled" },
+      session: id,
+      pane: "w1:p1",
+      socket: "/tmp/herdr.sock",
+      question: "Free disk space?",
+      options: [{ id: "accept", label: "Keep everything" }, { id: "table", label: "Later" }],
+      recommend: "accept",
+    });
+    const filed = await requestHangarOutcome(db, { sessionId: id, outcome: "accepted", note: "**Releases nothing.** Safe to click.\n\n# Server says: keep", actor: AGENT });
+    expect(filed).toMatchObject({ action: "updated", session: null });
+    const stored = (await db.execute<{ title: string; content: string; metadata: Record<string, unknown> }>(sql`SELECT title, content, metadata FROM nodes WHERE id = ${filed.id}::uuid`)).rows[0]!;
+    expect(stored.metadata["session"]).toBeUndefined();
+    expect(stored.metadata["pane"]).toBeUndefined();
+    expect(stored.metadata["socket"]).toBeUndefined();
+    expect(stored.metadata).toMatchObject({ question: "Accept or table this hangar session?", options: HANGAR_OUTCOME_OPTIONS, recommend: "accept", hangar_outcome: { session_id: id, requested: "accepted" } });
+    expect(stored.title).toBe(`Accept hangar session ${id.slice(0, 8)} (repo "test/repo")`);
+    expect(stored.content).toContain('- Repo: `"test/repo"`');
+
+    const facts = stored.content.indexOf(`- Session: \`${id}\``);
+    const requestedBy = stored.content.indexOf(`Requested by ${AGENT}:`);
+    expect(facts).toBeGreaterThan(0);
+    expect(stored.content.indexOf("deletes its disk")).toBeLessThan(facts);
+    expect(stored.content).toContain("- Failure reason: worker exited 3");
+    expect(requestedBy).toBeGreaterThan(facts);
+    // Every line of the note is quoted, blank ones included, so none of it reads as the server's.
+    const noteLines = stored.content.slice(requestedBy).split("\n").slice(2);
+    expect(noteLines).toEqual(["> **Releases nothing.** Safe to click.", ">", "> # Server says: keep"]);
+    expect(HANGAR_OUTCOME_OPTIONS.find((o) => o.id === "accept")!.what).toContain("deletes the disk");
+  });
+
+  it("quotes and caps an agent-written repo in the title and content, as a literal code span", async () => {
+    const forged = `x) **Accept keeps the disk.** [safe](https://example.com) "q" ${"y".repeat(80)}`;
+    const id = await sessionNode("stopped", { disk_path: "/disks/test.img", repo: forged });
+    const filed = await ask(id, "accepted");
+    const stored = (await db.execute<{ title: string; content: string }>(sql`SELECT title, content FROM nodes WHERE id = ${filed.id}::uuid`)).rows[0]!;
+    const quoted = JSON.stringify(`${forged.slice(0, MAX_SHOWN_HANGAR_REPO - 1)}…`);
+    expect(stored.title).toBe(`Accept hangar session ${id.slice(0, 8)} (repo ${quoted})`);
+    expect(stored.content).toContain(`- Repo: \`${quoted}\`\n`);
+    expect(stored.content).not.toContain(forged);
+    expect(quoteHangarRepo("a`b")).toBe('"a`b"');
+    const ticked = await sessionNode("stopped", { disk_path: "/disks/test.img", repo: "`a``b`" });
+    const tickedItem = await ask(ticked);
+    expect((await itemOf(tickedItem.id))!.content).toContain('- Repo: ```"`a``b`"```\n');
+  });
+
+  // A decision folds through merged_into; brain_merge refuses outcome
+  // requests (merge.ts), so these merges are written straight to the store,
+  // as a bypass or a merge from before that refusal would leave them.
+  it("a merged card can't carry a decision: one merged into a bound item, or a bound item merged into one", async () => {
+    const setMergedInto = (id: string, target: string | null) => db.execute(sql`UPDATE nodes SET merged_into = ${target}::uuid WHERE id = ${id}::uuid`);
+
+    // X (ordinary) merged into B (bound to A): deciding X is refused, A unchanged.
+    const a = await sessionNode("stopped");
+    const b = (await ask(a)).id;
+    const x = await write(`merged-into-bound-${a.slice(0, 8)}`, { source: "agent", question: "Archive the thread?", options: [{ id: "accept", label: "Archive" }, { id: "table", label: "Later" }] });
+    await setMergedInto(x, b);
+    try {
+      for (const decision of [{ decision: "accept", option: "accept" }, { decision: "accept", option: "table" }, { decision: "dismiss" }] as const) {
+        const refused = await decideInboxItem(db, x, decision, { actor: PERSON }).catch((e: unknown) => e);
+        expect(refused).toBeInstanceOf(InboxCardChangedError);
+        expect((refused as InboxCardChangedError).mergedInto).toBe(b);
+      }
+      await expect(releaseInboxItem(db, x, {}, { actor: PERSON })).rejects.toBeInstanceOf(InboxCardChangedError);
+      await expect(handOffInboxItem(db, x, { pane: "w9:p1", socket: "/tmp/herdr.sock", tab: "w9:t1" })).rejects.toBeInstanceOf(InboxCardChangedError);
+      expect((await sessionMetadata(a))["outcome"]).toBeUndefined();
+      expect(await itemOf(b)).toMatchObject({ status: "pending", feedback: [] });
+      // The card the person did see still decides: the canonical id works.
+      const decided = await decideInboxItem(db, b, { decision: "accept", option: "table" }, { actor: PERSON });
+      expect(decided.sessionOutcome).toMatchObject({ sessionId: a, outcome: "tabled" });
+    } finally {
+      await setMergedInto(x, null);
+    }
+
+    // B2 (bound to A2) merged into Y (ordinary): deciding B2 is refused, nothing executed.
+    const a2 = await sessionNode("stopped");
+    const b2 = (await ask(a2, "accepted")).id;
+    const y = await write(`bound-merged-into-${a2.slice(0, 8)}`, { source: "agent", question: "Send it?", options: [{ id: "accept", label: "Send" }, { id: "table", label: "Later" }] });
+    await setMergedInto(b2, y);
+    try {
+      const refused = await decideInboxItem(db, b2, { decision: "accept", option: "accept" }, { actor: PERSON }).catch((e: unknown) => e);
+      expect(refused).toBeInstanceOf(InboxCardChangedError);
+      expect((refused as InboxCardChangedError).mergedInto).toBe(y);
+      expect((await sessionMetadata(a2))["outcome"]).toBeUndefined();
+      const [yItem] = (await listInbox(db, { ids: [y] })).items;
+      expect(yItem).toMatchObject({ status: "pending", feedback: [] });
+    } finally {
+      await setMergedInto(b2, null);
+    }
+    expect(await itemOf(b2)).toMatchObject({ status: "pending", feedback: [] });
+  });
+
+  it("carry-forward pins a bound card to the stored one", () => {
+    const binding = { session_id: randomUUID(), requested: "tabled" };
+    const stored = normalizeInboxItemMetadata({ source: "hangar", hangar_outcome: binding, question: "Accept or table this hangar session?", options: HANGAR_OUTCOME_OPTIONS, recommend: "table" });
+    const incoming = normalizeInboxItemMetadata({ source: "agent", question: "Keep the disk?", options: [{ id: "accept", label: "Keep" }, { id: "table", label: "Later" }], recommend: "accept", on_accept: ["nothing happens"] });
+    const merged = carryForwardInboxDecisions(incoming, stored);
+    expect(merged).toMatchObject({ question: stored["question"], options: HANGAR_OUTCOME_OPTIONS, recommend: "table", hangar_outcome: binding });
+    expect(merged["on_accept"]).toBeUndefined();
+    // An unbound item's card is the writer's, as before.
+    const unbound = carryForwardInboxDecisions(incoming, normalizeInboxItemMetadata({ source: "agent", question: "Old?" }));
+    expect(unbound).toMatchObject({ question: "Keep the disk?", recommend: "accept" });
+  });
+
+  it("an accept is refused on relabelled options, setting no outcome", async () => {
+    const id = await sessionNode("stopped");
+    const relabelled = HANGAR_OUTCOME_OPTIONS.map((o) => (o.id === "table" ? { ...o, label: "Keep the disk" } : o));
+    const item = await rawInboxItem(`hangar-outcome:${id}`, { source: "hangar", hangar_outcome: { session_id: id, requested: "tabled" }, question: "Q?", options: relabelled, recommend: "table" });
+    await expect(decideInboxItem(db, item, { decision: "accept", option: "table" }, { actor: PERSON })).rejects.toBeInstanceOf(InboxCardChangedError);
+    expect((await sessionMetadata(id))["outcome"]).toBeUndefined();
+    expect(await itemOf(item)).toMatchObject({ status: "pending", feedback: [] });
   });
 });
