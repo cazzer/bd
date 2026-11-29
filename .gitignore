@@ -19,3 +19,4 @@ dist/
 
 # Personal inbox config (Org- or person-specific rules); see config/needs-me.example.yaml
 local/
+.superpowers/

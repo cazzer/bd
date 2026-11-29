@@ -21,6 +21,9 @@
 //   3. GET /healthz → 200 or 503 (no session, never writes);
 //   3a. POST /ingest/recorder → the live recorder's batch write
 //      (recorder-ingest.ts), body capped at MAX_RECORDER_BODY_BYTES;
+//   3b. POST /vocabulary/slice → the recorder's vocabulary read
+//      (vocabulary-slice.ts), body capped at MAX_VOCABULARY_BODY_BYTES;
+//      served read-only too, never writes;
 //   4. /mcp with a method other than GET/POST/DELETE → 405;
 //   5. a POST body is read here, capped at MAX_BODY_BYTES (413), parsed
 //      (400 on bad JSON), and handed to the SDK as parsedBody;
@@ -52,10 +55,12 @@ import type { AddressInfo } from "node:net";
 import { performance } from "node:perf_hooks";
 import type { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
+import type { VocabularySliceOptions } from "@breakdown/core";
 import type { Database } from "@breakdown/db";
 import type { LoopbackHost } from "./http-config.js";
 import { answerRecorderIngest, MAX_RECORDER_BODY_BYTES, RECORDER_INGEST_PATH } from "./recorder-ingest.js";
 import { isAllowedRequest, isLoopbackAddress } from "./request-guard.js";
+import { answerVocabularySlice, MAX_VOCABULARY_BODY_BYTES, VOCABULARY_SLICE_PATH } from "./vocabulary-slice.js";
 import { createServer } from "./server.js";
 import { describeConnectionError, type Pool } from "./startup.js";
 
@@ -202,6 +207,8 @@ export interface StartHttpServerOptions {
   host: LoopbackHost;
   /** Tests only: the source system recorder batches are written under. Default `recorder`. */
   recorderSourceSystem?: string;
+  /** Tests only: narrows the vocabulary slice's reads to their own rows. */
+  vocabularyScope?: VocabularySliceOptions;
 }
 
 export interface RunningHttpServer {
@@ -282,7 +289,7 @@ function track(set: Set<ServerResponse>, res: ServerResponse): void {
   res.once("close", () => set.delete(res));
 }
 
-/** Listens on host:port and serves /mcp, /healthz, and /ingest/recorder; rejects if the listen fails (EADDRINUSE included) or the bound address is not loopback. */
+/** Listens on host:port and serves /mcp, /healthz, /ingest/recorder, and /vocabulary/slice; rejects if the listen fails (EADDRINUSE included) or the bound address is not loopback. */
 export async function startHttpServer(options: StartHttpServerOptions): Promise<RunningHttpServer> {
   const { db, readOnly, target } = options;
   const registry = createSessionRegistry<Session>({ maxSessions: MAX_SESSIONS, idleLimitMs: IDLE_LIMIT_MS, now: () => performance.now() });
@@ -364,23 +371,35 @@ export async function startHttpServer(options: StartHttpServerOptions): Promise<
       return;
     }
 
-    if (pathname === RECORDER_INGEST_PATH) {
+    if (pathname === RECORDER_INGEST_PATH || pathname === VOCABULARY_SLICE_PATH) {
       if (method !== "POST") {
         sendJson(res, 405, { error: "method not allowed" }, { allow: "POST" });
         return;
       }
-      const body = await readBody(req, MAX_RECORDER_BODY_BYTES);
+      if (pathname === RECORDER_INGEST_PATH) {
+        const body = await readBody(req, MAX_RECORDER_BODY_BYTES);
+        if (body === undefined) {
+          req.resume();
+          res.once("finish", () => setTimeout(() => req.socket.destroy(), TOO_LARGE_LINGER_MS).unref());
+          sendJson(res, 413, { error: `request body exceeds ${MAX_RECORDER_BODY_BYTES} bytes` }, { connection: "close" });
+          return;
+        }
+        const answer = await answerRecorderIngest(body, {
+          db,
+          readOnly,
+          ...(options.recorderSourceSystem === undefined ? {} : { sourceSystem: options.recorderSourceSystem }),
+        });
+        sendJson(res, answer.status, answer.body);
+        return;
+      }
+      const body = await readBody(req, MAX_VOCABULARY_BODY_BYTES);
       if (body === undefined) {
         req.resume();
         res.once("finish", () => setTimeout(() => req.socket.destroy(), TOO_LARGE_LINGER_MS).unref());
-        sendJson(res, 413, { error: `request body exceeds ${MAX_RECORDER_BODY_BYTES} bytes` }, { connection: "close" });
+        sendJson(res, 413, { error: `request body exceeds ${MAX_VOCABULARY_BODY_BYTES} bytes` }, { connection: "close" });
         return;
       }
-      const answer = await answerRecorderIngest(body, {
-        db,
-        readOnly,
-        ...(options.recorderSourceSystem === undefined ? {} : { sourceSystem: options.recorderSourceSystem }),
-      });
+      const answer = await answerVocabularySlice(body, { db, ...(options.vocabularyScope === undefined ? {} : { scope: options.vocabularyScope }) });
       sendJson(res, answer.status, answer.body);
       return;
     }

@@ -644,3 +644,37 @@ export class InvalidTranscriptQueryError extends KnowledgeStoreError {
     super(`invalid transcript query: ${field} (got ${JSON.stringify(value)?.slice(0, 120)}) ${reason}`);
   }
 }
+
+/** A transcription-vocabulary slice request breaks its input contract (vocabulary.ts). */
+export class InvalidVocabularySliceError extends KnowledgeStoreError {
+  constructor(
+    readonly field: string,
+    reason: string,
+  ) {
+    super(`${field}: ${reason}`);
+  }
+}
+
+/** A `transcript_correction` breaks its contract, or names a target that is not an utterance containing `heard` (transcript-corrections.ts). */
+export class InvalidTranscriptCorrectionError extends KnowledgeStoreError {
+  constructor(
+    readonly field: string,
+    readonly value: unknown,
+    reason: string,
+    readonly itemLabel?: string,
+  ) {
+    super(`invalid transcript correction${itemLabel === undefined ? "" : ` ${itemLabel}`}: ${field} (got ${JSON.stringify(value)}) ${reason}`);
+  }
+}
+
+/** A `meeting_context` breaks its contract, or names no stored meeting (meeting-context.ts). */
+export class InvalidMeetingContextError extends KnowledgeStoreError {
+  constructor(
+    readonly field: string,
+    readonly value: unknown,
+    reason: string,
+    readonly itemLabel?: string,
+  ) {
+    super(`invalid meeting context${itemLabel === undefined ? "" : ` ${itemLabel}`}: ${field} (got ${JSON.stringify(value)}) ${reason}`);
+  }
+}

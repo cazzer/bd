@@ -133,11 +133,11 @@ const BOGUS_ID = "00000000-0000-0000-0000-000000000000";
 // --- Tool listing (spec: "No arbitrary SQL from the model", "Read-only mode") ---
 
 describe("tool listing", () => {
-  it("advertises all eleven tools with object-shaped input schemas, and no SQL passthrough tool", async () => {
+  it("advertises all fourteen tools with object-shaped input schemas, and no SQL passthrough tool", async () => {
     const { client } = await connectClient();
     const { tools } = await client.listTools();
     const names = tools.map((t) => t.name).sort();
-    expect(names).toEqual(["brain_get", "brain_history", "brain_link", "brain_list", "brain_map", "brain_merge", "brain_neighbors", "brain_ready", "brain_search", "brain_transcript", "brain_update_work_item", "brain_write"]);
+    expect(names).toEqual(["brain_correct_transcript", "brain_get", "brain_history", "brain_link", "brain_list", "brain_map", "brain_merge", "brain_neighbors", "brain_ready", "brain_search", "brain_set_meeting_context", "brain_transcript", "brain_update_work_item", "brain_vocabulary", "brain_write"]);
     for (const tool of tools) {
       expect(tool.inputSchema.type).toBe("object");
     }
@@ -675,7 +675,7 @@ describe("read-only mode", () => {
     const { client } = await connectClient({ readOnly: true });
     const { tools } = await client.listTools();
     const names = tools.map((t) => t.name).sort();
-    expect(names).toEqual(["brain_get", "brain_history", "brain_list", "brain_map", "brain_neighbors", "brain_ready", "brain_search", "brain_transcript"]);
+    expect(names).toEqual(["brain_get", "brain_history", "brain_list", "brain_map", "brain_neighbors", "brain_ready", "brain_search", "brain_transcript", "brain_vocabulary"]);
   });
 
   it("refuses brain_write with an explanatory error and persists nothing", async () => {
