@@ -136,6 +136,52 @@ private func sec(_ s: Double) -> Int { Int(s * 16_000) }
     }
 }
 
+@Suite struct LateSentenceCutTests {
+    /// 2 s of speech, `gap` s of quiet, 2 s of speech, fed with no hint (the probe is "still decoding").
+    func lineWithGap(_ gap: Double) -> (Chunker, key: String, voicedEnd: Int, resumeAt: Int) {
+        let c = Chunker(stream: .system, config: .defaults(for: .call))
+        _ = c.append(silence(1))
+        _ = c.append(tone(2))
+        _ = c.append(silence(gap))
+        _ = c.append(tone(2))
+        return (c, c.openChunkKey!, 48_000, 48_000 + Int(gap * 16_000))
+    }
+
+    @Test func aLateHintEndingASentenceCutsTheLineBackAtThePause() throws {
+        let (c, key, voicedEnd, resumeAt) = lineWithGap(0.8)
+        let probe = LineHint(key: key, text: "The hardware arrives on Tuesday.", throughSample: voicedEnd + 4_800)
+        let events = c.lateSentenceCut(hint: probe)
+        let head = try #require(events.first?.snapshot)
+        #expect(events.count == 1 && events[0].isFinal)
+        #expect(head.key == key)
+        #expect(head.endSample == resumeAt - 4_800)  // the next words keep their 0.3 s pre-roll
+        #expect(c.openChunkKey != key && c.openChunkStart == resumeAt - 4_800)
+        // Applying it again is a no-op: the hint names the old line.
+        #expect(c.lateSentenceCut(hint: probe).isEmpty)
+    }
+
+    @Test func noCutWhenTheHintDoesNotEndASentenceCoversLaterWordsOrThePauseWasShort() {
+        let (c, key, voicedEnd, resumeAt) = lineWithGap(0.8)
+        #expect(c.lateSentenceCut(hint: LineHint(key: key, text: "The hardware arrives on", throughSample: voicedEnd + 4_800)).isEmpty)
+        #expect(c.lateSentenceCut(hint: LineHint(key: key, text: "Tuesday. And then we", throughSample: resumeAt + 16_000)).isEmpty)
+        #expect(c.lateSentenceCut(hint: LineHint(key: "system-99", text: "Done.", throughSample: voicedEnd + 4_800)).isEmpty)
+        let (short, shortKey, shortEnd, _) = lineWithGap(0.4)  // under the 0.6 s sentence pause
+        #expect(short.lateSentenceCut(hint: LineHint(key: shortKey, text: "Done.", throughSample: shortEnd + 3_200)).isEmpty)
+        #expect(c.openChunkKey == key && short.openChunkKey == shortKey)
+    }
+}
+
+/// Answers a partial only after a delay, the way a prompted Whisper does,
+/// and a final with the whole text.
+final class SlowPartials: Transcriber, @unchecked Sendable {
+    let engineName = "Slow"
+    func transcribe(_ samples: [Float], final: Bool) async throws -> String {
+        if final { return samples.count > 3 * 16_000 ? "First sentence. Second sentence." : "One sentence." }
+        try await Task.sleep(nanoseconds: 300_000_000)
+        return samples.count < 3 * 16_000 ? "First sentence." : "First sentence. Second"
+    }
+}
+
 @Suite struct SegmentationRunnerTests {
     @Test func twoVoicesAFractionApartBecomeTwoLinesSplitAtTheChange() async {
         // Voice 0 speaks 0-3 s, voice 1 from 3.4 s; the diarizer reports both once 5 s are in.
@@ -170,6 +216,24 @@ private func sec(_ s: Double) -> Int { Int(s * 16_000) }
         #expect(finals.map(\.key) == ["system-0", "system-1"])
         #expect(finals.map(\.speaker) == ["speaker-1", "speaker-2"])
         #expect(abs(finals[1].occurredAt.timeIntervalSince1970 - 3.4) < 0.11)
+    }
+
+    @Test func aProbeThatComesBackAfterTheSpeakerResumedStillSplitsTheLine() async {
+        let sink = Collected()
+        let pipeline = StreamPipeline(stream: .mic, streamStart: Date(timeIntervalSince1970: 0), engine: { SlowPartials() }, sink: { await sink.add($0) })
+        let runner = StreamRunner(stream: .mic, pipeline: pipeline, chunkerConfig: .defaults(for: .call))
+        // Real-time-ish: 100 ms slices with a short sleep, so the slow probe lands after speech resumes.
+        let audio = silence(0.5) + tone(2) + silence(0.8) + tone(2) + silence(2)
+        for start in stride(from: 0, to: audio.count, by: 1_600) {
+            runner.continuation.yield(Array(audio[start..<min(start + 1_600, audio.count)]))
+            try? await Task.sleep(nanoseconds: 20_000_000)
+        }
+        await runner.finish()
+        let finals = await sink.items.filter(\.final)
+        #expect(finals.count == 2)
+        if finals.count == 2 {
+            #expect(abs(finals[1].occurredAt.timeIntervalSince1970 - 3.0) < 0.11)  // resume at 3.3 s minus 0.3 s pre-roll
+        }
     }
 
     @Test func theMicRunnerHasNoDiarizerAndIsNeverCut() async {
