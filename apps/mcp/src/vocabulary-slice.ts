@@ -20,8 +20,8 @@
 // good prompt (or the static list); prefix pinned names, encode, and truncate
 // by tokens; apply a new prompt from the next chunk on.
 //
-// http-server.ts owns the transport: loopback peer check, request guard
-// (Host pinned, foreign Origin refused), method check, and the size-capped
+// http-server.ts owns the transport: admission (core admission.ts: a
+// loopback peer needs no token, anyone else a client token), method check, and the size-capped
 // body read all run before this. This module turns a body into a status and
 // a JSON answer.
 

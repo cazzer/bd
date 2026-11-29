@@ -37,7 +37,8 @@
 //      Mcp-Session-Id names, when it speaks for that session's client;
 //   2. a declared body over MAX_BODY_BYTES → 413;
 //   3. GET /healthz → 200 or 503 (no session, never writes);
-//   3a. POST /ingest/recorder → the live recorder's batch write
+//   3a. POST /ingest/recorder → the live recorder's batch write (403 to a
+//      hangar session's token; a token-admitted run names its client)
 //      (recorder-ingest.ts), body capped at MAX_RECORDER_BODY_BYTES;
 //   3b. POST /vocabulary/slice → the recorder's vocabulary read
 //      (vocabulary-slice.ts), body capped at MAX_VOCABULARY_BODY_BYTES;
@@ -469,6 +470,14 @@ export async function startHttpServer(options: StartHttpServerOptions): Promise<
         return;
       }
       if (pathname === RECORDER_INGEST_PATH) {
+        // A hangar session's token never writes a recording: it would let a
+        // remote worker fabricate meeting transcripts (refused like
+        // SESSION_REFUSED_TOOLS on /mcp). Refused before the body is read.
+        if (admission.sessionId !== null) {
+          req.resume();
+          sendJson(res, 403, { error: "a hangar session's token cannot post recorder batches" }, { connection: "close" });
+          return;
+        }
         const body = await readBody(req, MAX_RECORDER_BODY_BYTES);
         if (body === undefined) {
           req.resume();
@@ -479,6 +488,7 @@ export async function startHttpServer(options: StartHttpServerOptions): Promise<
         const answer = await answerRecorderIngest(body, {
           db,
           readOnly,
+          client: admission.client,
           ...(options.recorderSourceSystem === undefined ? {} : { sourceSystem: options.recorderSourceSystem }),
         });
         sendJson(res, answer.status, answer.body);

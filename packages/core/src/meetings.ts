@@ -355,6 +355,12 @@ function utteranceTitle(speaker: string, text: string): string {
 export interface WriteRecorderBatchOptions {
   /** Default `recorder`. Tests only: lets a suite own and delete its rows in a shared database. */
   sourceSystem?: string;
+  /**
+   * The batch's ingest-run actor. Default `recorder`; a batch a client token
+   * admitted names that client (`<client> via recorder`, http-server.ts), as
+   * every other token-admitted write does (tailnet-hosting decision 4).
+   */
+  actor?: string;
 }
 
 export interface WriteRecorderBatchResult {
@@ -428,7 +434,7 @@ export async function writeRecorderBatch(db: Database, input: unknown, options: 
   const preparedNodes = unsafePrepareNodes(nodeInputs, DEFAULT_MAX_CONTENT_LENGTH, DEFAULT_MAX_METADATA_LENGTH, DEFAULT_MAX_TITLE_LENGTH);
 
   const stats = { meeting: meetingExt, utterances: batch.utterances.length, skipped };
-  const run = await openIngestRun(db, sourceSystem, { actor: RECORDER_ACTOR });
+  const run = await openIngestRun(db, sourceSystem, { actor: options.actor ?? RECORDER_ACTOR });
   try {
     const counts = await db.transaction(async (tx) => {
       const result = { created: 0, updated: 0, unchanged: 0 };

@@ -10,9 +10,11 @@
 // fire-and-forget poster, not a model session, and its writes are
 // attributed to the `recorder` source system, not `agent`.
 //
-// http-server.ts owns the transport: the loopback peer check, the request
-// guard (Host pinned, foreign Origin refused), the method check, and the
-// size-capped body read all run before this. This module turns a body
+// http-server.ts owns the transport: admission (core admission.ts: a
+// loopback peer needs no token, anyone else a client token; a hangar
+// session's token is refused before the body is read), the method check, and the size-capped
+// body read all run before this. A token-admitted batch's run names that
+// client (`<client> via recorder`). This module turns a body
 // into a status and a JSON answer, and nothing else. Validation is core's
 // `normalizeRecorderBatch` alone — no second schema here to drift from it.
 
@@ -23,6 +25,7 @@ import {
   InvalidRecorderBatchError,
   MetadataTooLargeError,
   TitleTooLargeError,
+  RECORDER_ACTOR,
   writeRecorderBatch,
 } from "@breakdown/core";
 import type { Database } from "@breakdown/db";
@@ -36,6 +39,8 @@ export interface RecorderIngestOptions {
   readOnly: boolean;
   /** Tests only; default `recorder`. */
   sourceSystem?: string;
+  /** The client token that admitted the request (http-server.ts), or null/absent for a tokenless loopback request. Never from the body. */
+  client?: string | null;
 }
 
 export interface RecorderIngestAnswer {
@@ -71,7 +76,10 @@ export async function answerRecorderIngest(body: Buffer, options: RecorderIngest
     return { status: 400, body: { error: "body is not valid JSON" } };
   }
   try {
-    const result = await writeRecorderBatch(options.db, parsed, options.sourceSystem === undefined ? {} : { sourceSystem: options.sourceSystem });
+    const result = await writeRecorderBatch(options.db, parsed, {
+      ...(options.sourceSystem === undefined ? {} : { sourceSystem: options.sourceSystem }),
+      ...(options.client == null ? {} : { actor: `${options.client} via ${RECORDER_ACTOR}` }),
+    });
     return { status: 200, body: { ...result } };
   } catch (err) {
     if (isCallerError(err)) return { status: 400, body: { error: (err as Error).message } };
