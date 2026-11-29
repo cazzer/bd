@@ -38,6 +38,16 @@ import {
   carryForwardInboxDecisions,
   loadStoredInboxMetadata,
   INBOX_ITEM_NODE_TYPE,
+  correctTranscript,
+  MAX_ATTENDEES,
+  MAX_CALENDAR_TITLE_LENGTH,
+  MAX_CORRECTION_TEXT_LENGTH,
+  MAX_SPEAKERS,
+  MEETING_CONTEXT_NODE_TYPE,
+  normalizeMeetingContextMetadata,
+  normalizeTranscriptCorrectionMetadata,
+  setMeetingContext,
+  TRANSCRIPT_CORRECTION_NODE_TYPE,
   normalizeWorkItemMetadata,
   patchWorkItem,
   ReservedHangarNodeError,
@@ -106,7 +116,7 @@ const writeSchema = z.object({
 export const writeTool: ToolDef<typeof writeSchema> = {
   name: "brain_write",
   description:
-    "Create or update one node, or a batch of nodes in one call (pass items as a single object or an array, up to 1000 items). Each item is upserted on (sourceSystem, externalId) — re-writing identical content is a no-op reported as 'unchanged'; changed content is 'updated'; a new key is 'created'. sourceSystem defaults to \"agent\" when omitted. All items in one call share a single ingest run attributed to source_system='agent' and to this client as actor, so this call's writes are identifiable and revertible as a unit. Items with nodeType \"work_item\" are validated against the work-item contract (metadata status/priority/assignee/closed_at/closed_reason/spec_id/project, where project is 1-64 characters of [a-z0-9._-]; missing status defaults to open, priority to 2; optional planning dates due_at and started_at in the same canonical instant form as occurred_at below, null removing either; optional decisions [{at, decision, note, item?}] and signals [{at, title, url?, gist}], the work's memory of what the person decided and what arrived about it, capped at the newest 50 each; a write replaces the node, so resend the whole metadata when appending) and one bad item rejects the whole batch. Items with nodeType \"view\" are validated against the view contract (metadata renderer is one of graph, feed, code, timeline, board; filter is the same selection brain_list accepts, without limit or cursor), and a node's default view is declared by linking a default_view edge from it to the view with brain_link — its child_of descendants inherit it. Items with nodeType \"inbox_item\" are things waiting on the person's decision (see the inbox-ingest skill); with a hangar session's token, only a new key or an item this session filed may be written (any other rejects the whole batch), and the item is bound to the session: use sourceSystem \"inbox\" and externalId = the canonical artifact key (e.g. asana:task/<gid>, gmail:thread/<id>) so signals about the same artifact dedupe; content is the markdown the person reads (context, then the proposed draft); metadata is validated against the inbox contract (source required; status one of pending, changes, accepted, dismissed, done — a new item is always stored pending (undigested until its url is read), and accepted, changes, and dismissed are the person's decisions, which no agent write sets: sending one leaves the stored status as it is; action e.g. reply/create_task/comment/review/ignore; url; from; priority 0-4; verdict; links [{label,url}]; feedback is the person's decision history, written only by their decisions — whatever you send is ignored and the stored history kept; revision is the one-line note an agent leaves when it re-queues an item after the person's note; close_reason is why it closed one on the note). Link an inbox item to the work_item it is a decision about with brain_link edgeType \"about\" (weight = match confidence). A batch's candidates link child_of the batch item. Hangar sessions are reserved: an item with nodeType \"hangar_session\" or sourceSystem \"hangar\" rejects the whole batch, since only the hangar queue writes them; queue one with brain_hangar_request instead. Outcome requests are reserved too: an item under sourceSystem \"inbox\" whose externalId starts \"hangar-outcome:\" rejects the whole batch; ask for one with brain_hangar_outcome_request. Any item's metadata may carry occurred_at — the moment the item belongs at on a timeline — as an ISO-8601 timestamp carrying a zone (Z or ±HH:MM) or a date alone (UTC); it is stored canonically (UTC, milliseconds, e.g. 2026-03-04T08:00:00.000Z), null removes it, and an unparseable value rejects the whole batch naming the item.",
+    "Create or update one node, or a batch of nodes in one call (pass items as a single object or an array, up to 1000 items). Each item is upserted on (sourceSystem, externalId) — re-writing identical content is a no-op reported as 'unchanged'; changed content is 'updated'; a new key is 'created'. sourceSystem defaults to \"agent\" when omitted. All items in one call share a single ingest run attributed to source_system='agent' and to this client as actor, so this call's writes are identifiable and revertible as a unit. Items with nodeType \"work_item\" are validated against the work-item contract (metadata status/priority/assignee/closed_at/closed_reason/spec_id/project, where project is 1-64 characters of [a-z0-9._-]; missing status defaults to open, priority to 2; optional planning dates due_at and started_at in the same canonical instant form as occurred_at below, null removing either; optional decisions [{at, decision, note, item?}] and signals [{at, title, url?, gist}], the work's memory of what the person decided and what arrived about it, capped at the newest 50 each; a write replaces the node, so resend the whole metadata when appending) and one bad item rejects the whole batch. Items with nodeType \"view\" are validated against the view contract (metadata renderer is one of graph, feed, code, timeline, board; filter is the same selection brain_list accepts, without limit or cursor), and a node's default view is declared by linking a default_view edge from it to the view with brain_link — its child_of descendants inherit it. Items with nodeType \"inbox_item\" are things waiting on the person's decision (see the inbox-ingest skill); with a hangar session's token, only a new key or an item this session filed may be written (any other rejects the whole batch), and the item is bound to the session: use sourceSystem \"inbox\" and externalId = the canonical artifact key (e.g. asana:task/<gid>, gmail:thread/<id>) so signals about the same artifact dedupe; content is the markdown the person reads (context, then the proposed draft); metadata is validated against the inbox contract (source required; status one of pending, changes, accepted, dismissed, done — a new item is always stored pending (undigested until its url is read), and accepted, changes, and dismissed are the person's decisions, which no agent write sets: sending one leaves the stored status as it is; action e.g. reply/create_task/comment/review/ignore; url; from; priority 0-4; verdict; links [{label,url}]; feedback is the person's decision history, written only by their decisions — whatever you send is ignored and the stored history kept; revision is the one-line note an agent leaves when it re-queues an item after the person's note; close_reason is why it closed one on the note). Link an inbox item to the work_item it is a decision about with brain_link edgeType \"about\" (weight = match confidence). A batch's candidates link child_of the batch item. Hangar sessions are reserved: an item with nodeType \"hangar_session\" or sourceSystem \"hangar\" rejects the whole batch, since only the hangar queue writes them; queue one with brain_hangar_request instead. Outcome requests are reserved too: an item under sourceSystem \"inbox\" whose externalId starts \"hangar-outcome:\" rejects the whole batch; ask for one with brain_hangar_outcome_request. Items with nodeType \"transcript_correction\" (metadata heard, meant: 1-100 characters each, different) and \"meeting_context\" (metadata calendar_title, attendees [{email, name?}], calendar_event_id, speakers {label: {name, email?}}; at least one of calendar_title/attendees/speakers) are validated against their contracts, but prefer brain_correct_transcript and brain_set_meeting_context, which also write the edge and (for meeting context) merge by field instead of replacing the node. Any item's metadata may carry occurred_at — the moment the item belongs at on a timeline — as an ISO-8601 timestamp carrying a zone (Z or ±HH:MM) or a date alone (UTC); it is stored canonically (UTC, milliseconds, e.g. 2026-03-04T08:00:00.000Z), null removes it, and an unparseable value rejects the whole batch naming the item.",
   schema: writeSchema,
   isWrite: true,
   async handler(ctx: ToolContext, args) {
@@ -138,7 +148,11 @@ export const writeTool: ToolDef<typeof writeSchema> = {
             ? normalizeViewMetadata(timed, { itemLabel })
             : nodeType === INBOX_ITEM_NODE_TYPE
               ? normalizeInboxItemMetadata(timed, { itemLabel })
-              : timed;
+              : nodeType === TRANSCRIPT_CORRECTION_NODE_TYPE
+                ? normalizeTranscriptCorrectionMetadata(timed, { itemLabel })
+                : nodeType === MEETING_CONTEXT_NODE_TYPE
+                  ? normalizeMeetingContextMetadata(timed, { itemLabel })
+                  : timed;
       // Keys as the upsert stores them (trimmed), so every pre-read below
       // reads the row the upsert will write.
       return {
@@ -351,6 +365,64 @@ export const updateWorkItemTool: ToolDef<typeof updateWorkItemSchema> = {
   },
 };
 
+// --- brain_correct_transcript ------------------------------------------------
+
+const correctTranscriptSchema = z.object({
+  utteranceId: uuidField,
+  heard: z.string().min(1).max(MAX_CORRECTION_TEXT_LENGTH),
+  meant: z.string().min(1).max(MAX_CORRECTION_TEXT_LENGTH),
+});
+
+export const correctTranscriptTool: ToolDef<typeof correctTranscriptSchema> = {
+  name: "brain_correct_transcript",
+  description:
+    "Record that the live transcript misheard a word: on the utterance (node id from brain_transcript or brain_search) whose text contains `heard`, the speaker meant `meant` " +
+    "(e.g. heard \"cherubles\", meant \"chain of custody\"). Writes a transcript_correction node and a `corrects` edge to the utterance in one transaction; the utterance text itself is " +
+    "left as transcribed. Corrections are the strongest signal for the recorder's vocabulary prompt (brain_vocabulary): every corrected `meant` is listed before any mined term, " +
+    "and a `heard` form never enters the prompt. Correcting the same heard text in the same utterance again updates that correction. Refused when the utterance's text does not " +
+    "contain `heard` (case-insensitive) or the id is not an utterance. Use it when the person tells you a word was wrong; do not guess corrections yourself.",
+  schema: correctTranscriptSchema,
+  isWrite: true,
+  async handler(ctx: ToolContext, args) {
+    const { ingestRunId, result } = await withAgentIngestRun(ctx.db, ctx.actor(), (run) => correctTranscript(ctx.db, run, args));
+    return { ingestRunId, ...result };
+  },
+};
+
+// --- brain_set_meeting_context --------------------------------------------------
+
+const attendeeSchema = z.object({ email: z.string().min(3).max(254), name: z.string().min(1).max(200).optional() }).strict();
+const speakerSchema = z.object({ name: z.string().min(1).max(200), email: z.string().min(3).max(254).optional() }).strict();
+
+const setMeetingContextSchema = z.object({
+  meetingId: uuidField,
+  calendarTitle: z.string().min(1).max(MAX_CALENDAR_TITLE_LENGTH).nullable().optional(),
+  attendees: z.array(attendeeSchema).max(MAX_ATTENDEES).nullable().optional(),
+  calendarEventId: z.string().min(1).max(500).nullable().optional(),
+  startsAt: z.string().min(1).max(64).nullable().optional(),
+  description: z.string().max(20_000).nullable().optional(),
+  speakers: z.record(z.string().min(1).max(100), speakerSchema).nullable().optional(),
+});
+
+export const setMeetingContextTool: ToolDef<typeof setMeetingContextSchema> = {
+  name: "brain_set_meeting_context",
+  description:
+    "Attach calendar facts to a recorded meeting, which the app cannot read itself: the matching event's title, attendees [{email, name?}], event id, start time (startsAt, " +
+    "ISO with a zone), and description, plus an optional speakers map {\"<recorder speaker label>\": {name, email?}} reserved for naming speakers. meetingId is the recorder's " +
+    `meeting id or the meeting's node id (brain_transcript returns it). Writes one ${MEETING_CONTEXT_NODE_TYPE} node per meeting with an \`about\` edge to it, merging by field: an ` +
+    "omitted field keeps its stored value, null removes it, a value replaces it (speakers as a whole map) — so a calendar match and later speaker names never erase each other. " +
+    `The recorder's vocabulary slice (brain_vocabulary) reads the title and attendees from here. At most ${MAX_ATTENDEES} attendees and ${MAX_SPEAKERS} speakers; at least one of ` +
+    "calendarTitle, attendees, speakers must remain. Refused for a meetingId that names no stored meeting.",
+  schema: setMeetingContextSchema,
+  isWrite: true,
+  async handler(ctx: ToolContext, args) {
+    const { ingestRunId, result } = await withAgentIngestRun(ctx.db, ctx.actor(), (run) =>
+      setMeetingContext(ctx.db, run, args, ctx.vocabularyScope?.recorderSourceSystem === undefined ? {} : { recorderSourceSystem: ctx.vocabularyScope.recorderSourceSystem }),
+    );
+    return { ingestRunId, ...result };
+  },
+};
+
 // --- brain_register_project ------------------------------------------------
 // register-beads-project: a beads project's registry row, by key and path,
 // without running bd (core beads-registration.ts). The path check depends on
@@ -397,4 +469,4 @@ export const registerProjectTool: ToolDef<typeof registerProjectSchema> = {
   },
 };
 
-export const writeTools: ToolDef[] = [writeTool, linkTool, mergeTool, updateWorkItemTool, registerProjectTool];
+export const writeTools: ToolDef[] = [writeTool, linkTool, mergeTool, updateWorkItemTool, correctTranscriptTool, setMeetingContextTool, registerProjectTool];

@@ -14,14 +14,19 @@
     "ingest:github": "tsx src/ingest-github.ts",
     "ingest:beads": "tsx src/ingest-beads.ts",
     "ingest:repo": "tsx src/ingest-git-repo.ts",
+    "ingest:vocabulary": "tsx src/ingest-vocabulary.ts",
     "client-token": "tsx src/cli/token.ts"
   },
   "dependencies": {
     "@breakdown/db": "workspace:*",
+    "@excalidraw/mermaid-to-excalidraw": "3.6.0",
     "drizzle-orm": "0.45.2",
+    "fractional-indexing": "3.2.0",
+    "jsdom": "30.1.2",
     "zod": "4.5.4"
   },
   "devDependencies": {
+    "@types/jsdom": "30.0.0",
     "tsx": "4.23.13",
     "typescript": "5.9.3"
   }

@@ -4,8 +4,9 @@
 // so this stays testable without a real HTTP request.
 
 import type { IncomingMessage } from "node:http";
-import type { HostBinary } from "@breakdown/core";
+import type { CanvasStoreOptions, HostBinary } from "@breakdown/core";
 import type { ClientTokenScope, Database } from "@breakdown/db";
+import type { CanvasLive } from "./canvas-live.js";
 import type { BeadsWatcher } from "./beads-watcher.js";
 import type { RunHerdrJson } from "./herdr-session.js";
 import type { ReviewWriter, RunHerdr } from "./review-writer.js";
@@ -63,6 +64,10 @@ export interface Context {
    * decision 4), or null for any other token or none. Absent means null.
    */
   sessionId?: string | null;
+  /** The canvas_scene LISTEN connection (canvas-live.ts). Optional; without it canvasEvents is refused. */
+  canvasLive?: CanvasLive;
+  /** Tests only: narrows the canvas procedures to their own boards, meetings and runs. */
+  canvasScope?: CanvasStoreOptions;
 }
 
 /** What admission established about a tokened request (dispatch.ts). */
@@ -82,7 +87,7 @@ export interface AdmittedClient {
 export const admittedClients = new WeakMap<IncomingMessage, AdmittedClient>();
 
 /** Builds the per-request context factory tRPC's HTTP adapter calls. `db` is created once, at startup, and shared across every request. */
-export function createContextFactory(db: Database, live: Pick<Context, "watcher" | "shutdownSignal" | "readOnly" | "reviewWriter" | "runHerdr" | "herdrJson" | "herdrSocket" | "sessionCwd" | "missingBinaries" | "reviewImageRoot"> = {}) {
+export function createContextFactory(db: Database, live: Pick<Context, "watcher" | "shutdownSignal" | "readOnly" | "reviewWriter" | "runHerdr" | "herdrJson" | "herdrSocket" | "sessionCwd" | "missingBinaries" | "reviewImageRoot" | "canvasLive"> = {}) {
   return async ({ req }: { req: IncomingMessage }): Promise<Context> => {
     const admitted = admittedClients.get(req);
     return { db, ...live, client: admitted?.client ?? null, scope: admitted?.scope ?? null, sessionId: admitted?.sessionId ?? null };

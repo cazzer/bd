@@ -85,6 +85,13 @@
       "when": 1794708750248,
       "tag": "0011_hangar_capacity_at",
       "breakpoints": true
+    },
+    {
+      "idx": 12,
+      "version": "7",
+      "when": 1795975776750,
+      "tag": "0012_canvas_scenes",
+      "breakpoints": true
     }
   ]
 }

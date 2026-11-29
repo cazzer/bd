@@ -90,6 +90,9 @@ const InboxView = lazy(async () => ({ default: (await import("./components/Inbox
 
 // The search results view (search-results-view): lazy like the inbox.
 const SearchView = lazy(async () => ({ default: (await import("./components/SearchView.js")).SearchView }));
+// The brainstorm canvas (add-live-canvas): lazy for its size — Excalidraw is
+// megabytes no other view should pay for.
+const CanvasView = lazy(async () => ({ default: (await import("./components/CanvasView.js")).CanvasView }));
 
 const LOADING_VIEW = (
   <main className="flex h-full w-screen items-center justify-center">
@@ -187,6 +190,12 @@ function renderView(route: Route) {
       return (
         <Suspense fallback={LOADING_VIEW}>
           <SearchView key="search" route={route} />
+        </Suspense>
+      );
+    case "canvas":
+      return (
+        <Suspense fallback={LOADING_VIEW}>
+          <CanvasView key={`canvas:${route.canvasId ?? "latest"}`} canvasId={route.canvasId} />
         </Suspense>
       );
   }

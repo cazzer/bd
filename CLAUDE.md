@@ -2,60 +2,26 @@
 
 This file provides instructions and context for AI coding agents working on this project.
 
-<!-- BEGIN BEADS INTEGRATION v:1 profile:minimal hash:6cd5cc61 -->
-## Beads Issue Tracker
+## Work Tracking
 
-This project uses **bd (beads)** for issue tracking. Run `bd prime` to see full workflow context and commands.
+Work is tracked in breakdown itself, as `work_item` nodes (contract: `packages/core/src/work-items.ts`), through the brain MCP tools. Beads is retired in this repo (2026-11-25): don't run `bd`, and never `bd init`.
 
-### Quick Reference
-
-```bash
-bd ready              # Find available work
-bd show <id>          # View issue details
-bd update <id> --claim  # Claim work
-bd close <id>         # Complete work
-```
-
-### Rules
-
-- Use `bd` for ALL task tracking — do NOT use TodoWrite, TaskCreate, or markdown TODO lists
-- Run `bd prime` for detailed command reference and session close protocol
-- Use `bd remember` for persistent knowledge — do NOT use MEMORY.md files
-
-**Architecture in one line:** issues live in a local Dolt DB; sync uses `refs/dolt/data` on your git remote; `.beads/issues.jsonl` is a passive export. See https://github.com/gastownhall/beads/blob/main/docs/SYNC_CONCEPTS.md for details and anti-patterns.
-
-## Agent Context Profiles
-
-The managed Beads block is task-tracking guidance, not permission to override repository, user, or orchestrator instructions.
-
-- **Conservative (default)**: Use `bd` for task tracking. Do not run git commits, git pushes, or Dolt remote sync unless explicitly asked. At handoff, report changed files, validation, and suggested next commands.
-- **Minimal**: Keep tool instruction files as pointers to `bd prime`; use the same conservative git policy unless active instructions say otherwise.
-- **Team-maintainer**: Only when the repository explicitly opts in, agents may close beads, run quality gates, commit, and push as part of session close. A current "do not commit" or "do not push" instruction still wins.
+- Find work: `brain_ready` (pass `specId` to scope it to one OpenSpec change), or `brain_list` with `nodeTypes: ["work_item"]` and a `project` predicate.
+- Create: `brain_write` with `nodeType: "work_item"`, `externalId: "breakdown:<change-name>"` (one item per OpenSpec change or task group), metadata `{status, priority, project, spec_id, assignee}`.
+- Order and hierarchy: `brain_link` with `blocks` (source must close before target can be worked) or `child_of` (source is a child of target).
+- Change status, priority or assignee with `brain_update_work_item`, never by re-sending the node. Close with a `closed_reason`.
+- Don't use TodoWrite, TaskCreate or markdown TODO lists for project work.
+- Work items are per machine. Breakdown is developed on more than one laptop, each with its own database and its own feature focus; git and OpenSpec are the only shared surface. An OpenSpec change with no work item in this machine's brain is being driven from another machine: leave it alone unless asked.
 
 ## Session Completion
 
-This protocol applies when ending a Beads implementation workflow. It is subordinate to explicit user, repository, and orchestrator instructions.
+Subordinate to explicit user and orchestrator instructions.
 
-1. **File issues for remaining work** - Create beads for anything that needs follow-up
-2. **Run quality gates** (if code changed) - Tests, linters, builds
-3. **Update issue status** - Close finished work, update in-progress items
-4. **Handle git/sync by active profile**:
-   ```bash
-   # Conservative/minimal/default: report status and proposed commands; wait for approval.
-   git status
-
-   # Team-maintainer opt-in only, unless current instructions forbid it:
-   git pull --rebase
-   git push
-   git status
-   ```
-5. **Hand off** - Summarize changes, validation, issue status, and any blocked sync/commit/push step
-
-**Critical rules:**
-- Explicit user or orchestrator instructions override this Beads block.
-- Do not commit or push without clear authority from the active profile or the current user request.
-- If a required sync or push is blocked, stop and report the exact command and error.
-<!-- END BEADS INTEGRATION -->
+1. **File work items** for anything that needs follow-up.
+2. **Run quality gates** if code changed: `pnpm check`.
+3. **Update work item status:** close finished work, update in-progress items.
+4. **Git:** don't commit or push unless the user asks. At handoff, report `git status` and the commands you'd run.
+5. **Hand off:** changes, validation, work item status, and anything blocked.
 
 
 ## Project
@@ -64,11 +30,11 @@ This protocol applies when ending a Beads implementation workflow. It is subordi
 
 ## Workflow
 
-Specs are driven by **OpenSpec**, work is tracked by **beads**. Both are deliberately temporary — absorbing them into breakdown itself is an explicit goal (`bd-98d`).
+Specs are driven by **OpenSpec**; work is tracked by **breakdown work items** (see Work Tracking). OpenSpec is deliberately temporary — absorbing it into breakdown is an explicit goal.
 
 - Spec of record: `openspec/changes/<change>/` — proposal, capability specs, design, tasks. Run `openspec list`, `openspec status --change <name>`, `openspec validate <name> --strict`.
-- Work of record: `bd ready` to find available work, `bd show <id>`, `bd update <id> --claim`, `bd close <id>`.
-- Beads carry `--spec-id <change-name>` linking them back to the OpenSpec change. A task group in `tasks.md` maps to one bead; the checkbox list inside the group is the detail.
+- Work of record: `brain_ready` to find available work, `brain_get` for detail, `brain_update_work_item` to claim (`assignee`, `status: in_progress`) and close.
+- Work items carry `spec_id: <change-name>` linking them back to the OpenSpec change. A task group in `tasks.md` maps to one work item; the checkbox list inside the group is the detail.
 - New feature work starts with `/opsx:propose`, not with code.
 
 ## Build & Test
@@ -94,9 +60,14 @@ pnpm monorepo, TypeScript, ESM, Node 22.
 
 Data model: typed `nodes` joined by `edges` that carry provenance (source system, ingest run) and a confidence weight, because most edges are agent-asserted. Node title and content are indexed by a generated `tsvector` column. Retrieval is one SQL statement: full-text search picks seeds, a recursive CTE expands a bounded, score-decayed subgraph.
 
-**No model call anywhere in this codebase — not in the read path, not in the write path, not in a background job.** The app holds no model credential and takes no model dependency. The only environment variables it reads are `DATABASE_URL`, `BRAIN_READ_ONLY`, and `WEB_SERVER_PORT`; adding an API key of any kind is an architecture change, not a feature. The container launcher (`bin/container-launch.mjs`, the image's entrypoint) is deployment glue like the launchd plist: it alone reads `BREAKDOWN_*` env and passes it to the servers as flags, so the servers read no configuration from the environment beyond `DATABASE_URL`, `BRAIN_READ_ONLY`, and `WEB_SERVER_PORT` (`PATH` and `HOME` are read to find host binaries and the default media root, not as configuration). The HTTP server's port and bind host are command-line flags (`--port`, `--host`), not environment variables. The default bind is loopback. Exposure beyond it is opt-in — `--host` plus `--allow-host <name>` per name remote clients use, flags never env — and every off-loopback request needs a per-client token (`pnpm -s client-token create <client> --scope human|agent|hangar|relay`, `list`, `revoke`), stored hashed in `client_tokens`. Tokens are minted only by that host CLI or by a hangar claim (a session token bound to the claimed session, revoked when the session ends), and never minted, listed, or revoked through MCP or tRPC. A token's scope decides what it reaches: `human` the web API and MCP; `agent` MCP and the web API's agent procedures (filing and completing inbox requests, and the reads the inbox scripts use) and review media uploads (`/review-uploads/`, never `/review-images/`), plus its own session's `GET /hangar/v1/messages` when it is a session token; `hangar` only the hangar service endpoints under `/hangar/v1/` (contract: `docs/hangar-api.md`); `relay` only the laptop relay's endpoints under `/relay/v1/` (contract: `docs/relay.md`). `/healthz` admits a token of any scope. People's decisions are `human`-only. Each tRPC procedure declares its scopes (`humanProcedure` or `agentProcedure`), and a tokenless loopback request counts as `human`.
+**No model credential, no per-token billing, and reads never depend on a model.** The app holds no API key and no model credential. The only environment variables it reads are `DATABASE_URL`, `BRAIN_READ_ONLY`, and `WEB_SERVER_PORT`; adding a credential of any kind is an architecture change, not a feature. The container launcher (`bin/container-launch.mjs`, the image's entrypoint) is deployment glue like the launchd plist: it alone reads `BREAKDOWN_*` env and passes it to the servers as flags, so the servers read no configuration from the environment beyond `DATABASE_URL`, `BRAIN_READ_ONLY`, and `WEB_SERVER_PORT` (`PATH` and `HOME` are read to find host binaries and the default media root, not as configuration). The HTTP server's port and bind host are command-line flags (`--port`, `--host`), not environment variables. The default bind is loopback. Exposure beyond it is opt-in — `--host` plus `--allow-host <name>` per name remote clients use, flags never env — and every off-loopback request needs a per-client token (`pnpm -s client-token create <client> --scope human|agent|hangar|relay`, `list`, `revoke`), stored hashed in `client_tokens`. Tokens are minted only by that host CLI or by a hangar claim (a session token bound to the claimed session, revoked when the session ends), and never minted, listed, or revoked through MCP or tRPC. A token's scope decides what it reaches: `human` the web API and MCP; `agent` MCP and the web API's agent procedures (filing and completing inbox requests, and the reads the inbox scripts use) and review media uploads (`/review-uploads/`, never `/review-images/`), plus its own session's `GET /hangar/v1/messages` when it is a session token; `hangar` only the hangar service endpoints under `/hangar/v1/` (contract: `docs/hangar-api.md`); `relay` only the laptop relay's endpoints under `/relay/v1/` (contract: `docs/relay.md`). `/healthz` admits a token of any scope. People's decisions are `human`-only. Each tRPC procedure declares its scopes (`humanProcedure` or `agentProcedure`), and a tokenless loopback request counts as `human`.
 
-Intelligence enters exclusively through MCP, from a session the user is already paying for by subscription. The agent is the loading and linking mechanism, not a runtime dependency: it reads source material, decides what matters and what relates to what, and writes nodes and explicit edges through the `brain_*` tools. "Run a linking pass on the repo I just imported" is a request a person makes to their own Claude session — never a job this app runs on their behalf.
+Two things are allowed:
+
+1. **Local on-device models with no credential** — speech-to-text, speaker diarization, embeddings later if `bd-55t` wants them. They run on the person's machine at no per-token cost, and nothing in the read path waits on one.
+2. **Starting the person's own Claude session** through one explicit agent-runner boundary (their own login, e.g. headless Claude Code), never a credential the app holds. The session's writes still go through the `brain_*` tools, so provenance and history stay intact.
+
+The agent is the loading and linking mechanism, not a runtime dependency: it reads source material, decides what matters and what relates to what, and writes nodes and explicit edges through MCP. The database stores that judgment and serves it deterministically.
 
 Serving a query, and every write the app performs itself, is pure Postgres.
 
@@ -120,4 +91,6 @@ Serving a query, and every write the app performs itself, is pure Postgres.
 - `hangar_session` nodes are written only by `packages/core/src/hangar.ts` (request, claim, update, requeue — each inside an ingest run under source `hangar`); `brain_write` refuses the `hangar_session` type and the `hangar` source system, so no agent can forge a session or its state, and the module's reads also require `source_system = 'hangar'`. A session's state moves forward only, as `checkHangarTransition` allows (`queued → claimed → running → stopped`, `failed` from any but `stopped`; only a claim sets `claimed`, only a requeue sets `queued` again). Check-ins (`hangar_check_ins`) and worker messages (`hangar_messages`) are tables, not nodes: liveness and delivery, not knowledge, so they write no revisions. A session token dies with its session: reaching `stopped` or `failed`, or a requeue, revokes it in the same transaction. Hangar's capacity is stored as sent (`hangar_check_ins.capacity`, with `capacity_at`) and parsed leniently on read; why a queued session waits (`explainQueuedSessions`) is computed on read from it and the session registry, never stored, and only a reason's `disk:` prefix is contract.
 - A hangar session's `outcome` (`accepted` or `tabled`, on a `stopped` or `failed` session) is a person's decision and nothing else's: it is set only by `setHangarSessionOutcome` from the `human`-only tRPC `hangarSessionOutcome` (the board drawer's Accept/Table) or by a person accepting a `hangar_outcome` inbox item (`unsafeSetHangarSessionOutcomeInTx`, in the decision's transaction). An agent can only ask (`brain_hangar_outcome_request`, refused to session tokens); hangar never sets it (an `outcome` in its `PATCH` is dropped like any unknown field). Hangar acts on either outcome the same way — removes the container, deletes the disk, and acks with `container` and `disk_path` null — and from then the session is `released` (outcome set, no disk path) and its outcome is final. Unused PATCH fields are ignored, not refused, so independently deployed hangar versions keep working: `reason` counts only with `state: "failed"`.
 - The laptop relay (`docs/relay.md`, `apps/web/server/relay/`, run by `bin/relay.mjs`) is how a Breakdown without `bd` or `herdr` (the Jetson) gets review decisions, herdr replies, and beads re-ingests done: the server queues them as `relay_actions` rows (`packages/core/src/relay.ts`; bookkeeping, not nodes), and a relay on the Mac with a `relay`-scoped token claims, runs, and reports each one. With the binaries present the server runs them directly and queues nothing. Payloads are validated data, never command strings; every `bd`/`herdr` argument vector is checked against `relay-allowlist.ts` at enqueue and again in the relay's runners before `execFile`, and a `cwd` must be a checkout in the relay's own registry. The relay runs the server's own review writer and beads watcher; its pushes (`POST /relay/v1/beads-ingest`) carry raw `bd` output, and the server builds the nodes and applies them under source `beads` with the ingest run's actor set to the relay's client name. The relay's token lives in its own 0600 file, never an environment variable. Its launchd plist (`pnpm relay:service install`) sets `PATH` to the directories of `bd` and `herdr` resolved at install, because launchd's PATH has neither; that is deployment glue like the MCP plist, not configuration the servers read.
-- Loaders and their source systems: `pnpm db:seed` writes `docs/` and `openspec/` markdown under `repo`; `pnpm ingest:github` under `github`; `pnpm ingest:beads` under `beads`; `pnpm ingest:repo <path> [--key <k>]` mirrors a git checkout under `git` — one `file` node per loaded tracked file (generated, oversized, binary, and missing files are counted as skipped, not stored), one `directory` node per ancestor on a loaded file's path, and a `repo` root whose external id is `<key>` alone; every entry is `<key>:<path>` (`packages/core/src/git-repo.ts`). `child_of` is the containment relation for file trees exactly as for work items: source is a child of target, exactly one per non-root node, so a walk upward is one indexed probe per level. The markdown seed and the git loader both hold `docs/**/*.md` and `openspec/**/*.md`, under different source systems and node types — intended duplication across systems, the case `brain_merge` exists for, not something a loader dedupes. A file removed from the checkout keeps its `git` node until the stale-node sweep lands (`bd-aow.3`).
+- Loaders and their source systems: `pnpm db:seed` writes `docs/` and `openspec/` markdown under `repo`; `pnpm ingest:github` under `github`; `pnpm ingest:beads` under `beads`; `pnpm ingest:repo <path> [--key <k>]` mirrors a git checkout under `git` — one `file` node per loaded tracked file (generated, oversized, binary, and missing files are counted as skipped, not stored), one `directory` node per ancestor on a loaded file's path, and a `repo` root whose external id is `<key>` alone; every entry is `<key>:<path>` (`packages/core/src/git-repo.ts`). `child_of` is the containment relation for file trees exactly as for work items: source is a child of target, exactly one per non-root node, so a walk upward is one indexed probe per level. The markdown seed and the git loader both hold `docs/**/*.md` and `openspec/**/*.md`, under different source systems and node types — intended duplication across systems, the case `brain_merge` exists for, not something a loader dedupes. A file removed from the checkout keeps its `git` node until the stale-node sweep lands (`bd-aow.3`). `pnpm ingest:vocabulary` mines every canonical written node (never `utterance`, `meeting`, code, or its own node types) into `vocabulary_term` nodes under `vocabulary`, external id `term:<key>`; a term no longer found is kept with `source_count: 0`, and `excluded` survives re-mining (`packages/core/src/vocabulary.ts`).
+- Brainstorm boards (`add-live-canvas`): a `canvas` node per recorder meeting (source system `canvas`, external id `meeting:<uuid>`, or `scratch`), with its Excalidraw scene in `canvas_scenes`. A trigger there runs `pg_notify('canvas_scene')`, which is how the web server hears writes from the MCP process. The node's content is the board summary, written only when it changes. Agents draw with `brain_canvas_apply` (keyed `card`/`spec`/`diagram`/`connect`/`remove` ops, applied server-side in `packages/core/src/canvas/`) and read with `brain_canvas_read`. A field the person edited is never overwritten (`customData.breakdown.wrote`). How a session runs brainstorm mode: `.claude/skills/brainstorm/SKILL.md`. Excalidraw's fonts are served locally (`vite.config.ts`, plus a pnpm patch on its esm.sh fallback), so a board makes no remote request.
+- Transcription vocabulary has two session-written node types. A `transcript_correction` (`heard`, `meant`) has a `corrects` edge to its utterance and never changes the utterance's text. A `meeting_context` (`calendar_title`, `attendees`, reserved `speakers`) has an `about` edge to a recorder meeting. It is its own node because the recorder re-posts the meeting every ~0.5 s and upsert replaces metadata. `brain_set_meeting_context` merges it by field, while `brain_write` replaces it. Both contracts are enforced at every writer, never by the database. The recorder reads `POST /vocabulary/slice` on `:5320`. Its cap (`maxTerms`/`maxChars`) is the guard against overfitting the Whisper prompt.

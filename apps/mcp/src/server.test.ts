@@ -12,7 +12,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import type { EdgeInput, IngestRunHandle, NodeInput } from "@breakdown/core";
-import { closeIngestRun, mergeNodes, openIngestRun, resolveDefaultViews, upsertEdges, upsertNodes } from "@breakdown/core";
+import { closeIngestRun, mergeNodes, openIngestRun, resolveDefaultViews, upsertEdges, upsertNodes, writeRecorderBatch } from "@breakdown/core";
 import { createDb, createPool, edges, ingestRuns, nodes, resolveDatabaseUrl, type Database } from "@breakdown/db";
 import { createServer, type CreateServerOptions } from "./server.js";
 
@@ -134,11 +134,14 @@ const BOGUS_ID = "00000000-0000-0000-0000-000000000000";
 // --- Tool listing (spec: "No arbitrary SQL from the model", "Read-only mode") ---
 
 describe("tool listing", () => {
-  it("advertises all sixteen tools with object-shaped input schemas, and no SQL passthrough tool", async () => {
+  it("advertises all twenty-two tools with object-shaped input schemas, and no SQL passthrough tool", async () => {
     const { client } = await connectClient();
     const { tools } = await client.listTools();
     const names = tools.map((t) => t.name).sort();
     expect(names).toEqual([
+      "brain_canvas_apply",
+      "brain_canvas_read",
+      "brain_correct_transcript",
       "brain_get",
       "brain_hangar_outcome_request",
       "brain_hangar_request",
@@ -153,7 +156,10 @@ describe("tool listing", () => {
       "brain_ready",
       "brain_register_project",
       "brain_search",
+      "brain_set_meeting_context",
+      "brain_transcript",
       "brain_update_work_item",
+      "brain_vocabulary",
       "brain_write",
     ]);
     for (const tool of tools) {
@@ -708,7 +714,7 @@ describe("read-only mode", () => {
     const { client } = await connectClient({ readOnly: true });
     const { tools } = await client.listTools();
     const names = tools.map((t) => t.name).sort();
-    expect(names).toEqual(["brain_get", "brain_hangar_sessions", "brain_hangar_status", "brain_history", "brain_list", "brain_map", "brain_neighbors", "brain_ready", "brain_search"]);
+    expect(names).toEqual(["brain_canvas_read", "brain_get", "brain_hangar_sessions", "brain_hangar_status", "brain_history", "brain_list", "brain_map", "brain_neighbors", "brain_ready", "brain_search", "brain_transcript", "brain_vocabulary"]);
   });
 
   it("refuses brain_write with an explanatory error and persists nothing", async () => {
@@ -983,6 +989,106 @@ describe("brain_ready", () => {
     expect(report.blocked[0]).toMatchObject({ externalId: "D", openBlockerIds: [m.get("C")], inCycle: false });
     expect(report.cycleMemberIds).toEqual([]);
     expect(report.truncated).toBe(false);
+  });
+});
+
+describe("brain_transcript", () => {
+  async function recordMeeting(src: string, count: number, textOf: (i: number) => string = (i) => `utterance number ${i}`) {
+    usedSourceSystems.push(src);
+    const id = randomUUID();
+    const utterances = Array.from({ length: count }, (_, i) => {
+      const at = new Date(Date.UTC(2001, 1, 3, 10, 0, i)).toISOString();
+      return { key: `mic-${i}`, speaker: i % 2 === 0 ? "me" : "others", stream: i % 2 === 0 ? "mic" : "system", text: textOf(i), occurred_at: at, final: true };
+    });
+    const result = await writeRecorderBatch(db, { meeting: { id, mode: "call", status: "recording", occurred_at: "2001-02-03T10:00:00Z" }, utterances }, { sourceSystem: src });
+    return { externalUuid: id, meetingId: result.meetingId };
+  }
+
+  it("reads a meeting's utterances in spoken order, then only what changed since the cursor, in read-only mode (spec: polling for new speech)", async () => {
+    const src = `mcp-rec-${uniqueSuffix()}`;
+    const { externalUuid, meetingId } = await recordMeeting(src, 3);
+    const { client } = await connectClient({ readOnly: true });
+
+    const first = parseText(await client.callTool({ name: "brain_transcript", arguments: { meetingId } }));
+    expect(first.meeting).toMatchObject({ id: meetingId, mode: "call", status: "recording" });
+    expect(first.utterances.map((u: any) => [u.speaker, u.text])).toEqual([
+      ["me", "utterance number 0"],
+      ["others", "utterance number 1"],
+      ["me", "utterance number 2"],
+    ]);
+    expect(first.hasMore).toBe(false);
+
+    await writeRecorderBatch(
+      db,
+      {
+        meeting: { id: externalUuid, mode: "call", status: "recording", occurred_at: "2001-02-03T10:00:00Z" },
+        utterances: [{ key: "mic-3", speaker: "me", stream: "mic", text: "a new thought", occurred_at: "2001-02-03T10:00:09Z", final: false }],
+      },
+      { sourceSystem: src },
+    );
+    const next = parseText(await client.callTool({ name: "brain_transcript", arguments: { meetingId, cursor: first.cursor } }));
+    expect(next.utterances.map((u: any) => [u.text, u.final])).toEqual([["a new thought", false]]);
+  });
+
+  it("drops the oldest utterances, not the newest, when a tail overflows the budget, and pages a changed-since read instead of dropping", async () => {
+    const src = `mcp-rec-${uniqueSuffix()}`;
+    const { meetingId } = await recordMeeting(src, 30, (i) => `utterance number ${i} ${"words ".repeat(40)}`);
+    const { client } = await connectClient({ readOnly: true, responseCharBudget: 4_000 });
+
+    const tail = parseText(await client.callTool({ name: "brain_transcript", arguments: { meetingId } }));
+    expect(tail.utterances.length).toBeLessThan(30);
+    expect(tail.utterances.at(-1).text).toMatch(/^utterance number 29 /);
+    expect(tail.hasMore).toBe(true);
+
+    // A tail's cursor is past everything, so page the changed-since read from the start of time.
+    const seen = new Set<string>();
+    let cursor = Buffer.from(JSON.stringify({ u: "1970-01-01T00:00:00.000000Z", i: "00000000-0000-0000-0000-000000000000" })).toString("base64url");
+    for (let calls = 0; calls < 30; calls++) {
+      const page = parseText(await client.callTool({ name: "brain_transcript", arguments: { meetingId, cursor } }));
+      expect(page.truncated).toBe(false);
+      for (const u of page.utterances) seen.add(u.text);
+      cursor = page.cursor;
+      if (!page.hasMore) break;
+    }
+    expect(seen.size).toBe(30);
+  });
+
+  it("marks uncertain words as word(?) and returns the entries, leaving other utterances unchanged (spec: one uncertain word, old utterances)", async () => {
+    const src = `mcp-rec-${uniqueSuffix()}`;
+    usedSourceSystems.push(src);
+    const id = randomUUID();
+    const entry = { index: 2, word: "Zephyr", offset: 0.8, duration: 0.4, score: 0.31, clip: "/tmp/clips/a/system-0-2.wav" };
+    const { meetingId } = await writeRecorderBatch(
+      db,
+      {
+        meeting: { id, mode: "call", status: "recording", occurred_at: "2001-02-03T10:00:00Z" },
+        utterances: [
+          { key: "system-0", speaker: "speaker-1", stream: "system", text: "We met Zephyr on Friday.", occurred_at: "2001-02-03T10:00:01Z", final: true, uncertain: [entry] },
+          { key: "mic-0", speaker: "me", stream: "mic", text: "Sounds good.", occurred_at: "2001-02-03T10:00:04Z", final: true },
+        ],
+      },
+      { sourceSystem: src },
+    );
+    const { client } = await connectClient({ readOnly: true });
+    const t = parseText(await client.callTool({ name: "brain_transcript", arguments: { meetingId } }));
+    expect(t.utterances[0]).toMatchObject({ text: "We met Zephyr(?) on Friday.", uncertain: [entry] });
+    expect(t.utterances[1].text).toBe("Sounds good.");
+    expect(t.utterances[1]).not.toHaveProperty("uncertain");
+    const [stored] = await db.select().from(nodes).where(and(eq(nodes.sourceSystem, src), eq(nodes.externalId, `meeting:${id}/system-0`)));
+    expect(stored!.content).toBe("We met Zephyr on Friday.");
+  });
+
+  it("names meetingId for a non-meeting node and cursor for a malformed cursor", async () => {
+    const src = `mcp-rec-${uniqueSuffix()}`;
+    await recordMeeting(src, 1);
+    const [utterance] = await db.select().from(nodes).where(and(eq(nodes.sourceSystem, src), eq(nodes.nodeType, "utterance")));
+    const { client } = await connectClient({ readOnly: true });
+    const raw: any = await client.callTool({ name: "brain_transcript", arguments: { meetingId: utterance!.id } });
+    expect(raw.isError).toBe(true);
+    expect(firstText(raw)).toMatch(/meetingId/);
+    const bad: any = await client.callTool({ name: "brain_transcript", arguments: { cursor: "garbage" } });
+    expect(bad.isError).toBe(true);
+    expect(firstText(bad)).toMatch(/cursor/);
   });
 });
 
@@ -1282,5 +1388,69 @@ describe("brain_ready under a tight response budget", () => {
     expect(report.truncationNote).toMatch(/blockedLimit/);
     expect(report.truncationNote).not.toMatch(/readyLimit/);
     for (const b of report.blocked) expect(b.kind).toBeUndefined();
+  });
+});
+
+describe("brain_canvas_read / brain_canvas_apply", () => {
+  it("draws on the latest meeting's board, keeps a hand edit on update, and reads that edit back (spec: canvas tools)", async () => {
+    const suffix = uniqueSuffix();
+    const rec = `mcp-rec-${suffix}`;
+    const canvas = `mcp-canvas-${suffix}`;
+    usedSourceSystems.push(rec, canvas);
+    const meetingUuid = randomUUID();
+    const { meetingId } = await writeRecorderBatch(db, { meeting: { id: meetingUuid, mode: "solo", status: "recording", occurred_at: "2001-02-03T10:00:00Z" }, utterances: [] }, { sourceSystem: rec });
+    const canvasScope = { canvasSourceSystem: canvas, recorderSourceSystem: rec, humanSourceSystem: `mcp-human-${suffix}` };
+    const { client } = await connectClient({ canvasScope });
+
+    const empty = parseText(await client.callTool({ name: "brain_canvas_read", arguments: {} }));
+    expect(empty).toMatchObject({ exists: false, items: [], person: [] });
+    expect(empty.canvas.meetingId).toBe(meetingId);
+
+    const applied = parseText(
+      await client.callTool({
+        name: "brain_canvas_apply",
+        arguments: {
+          ops: [
+            { op: "card", key: "auth-flow", title: "Sketch the login flow" },
+            { op: "card", key: "rate-limit", title: "Rate-limit the API", color: "red" },
+            { op: "diagram", key: "system", title: "System", mermaid: "flowchart LR\n  a[Recorder] --> b(MCP)" },
+          ],
+        },
+      }),
+    );
+    toolRunIds.push(applied.ingestRunId);
+    expect(applied.created).toBe(true);
+    expect(applied.outcomes.map((o: any) => o.result)).toEqual(["created", "created", "created"]);
+    expect(applied.canvas.url).toMatch(/\/canvas\?canvas=/);
+
+    // The person retypes a card in the browser (what canvasSave stores).
+    const { readCanvas, saveCanvasScene } = await import("@breakdown/core");
+    const scene = (await readCanvas(db, { canvasId: applied.canvas.id }, canvasScope)).elements;
+    const edited = scene.map((e) => (e.id === "bd:auth-flow:text" ? { ...e, originalText: "Login flow: passkeys first", text: "Login flow: passkeys first", version: e.version + 1 } : e));
+    await saveCanvasScene(db, applied.canvas.id, edited, canvasScope);
+
+    const update = parseText(
+      await client.callTool({ name: "brain_canvas_apply", arguments: { canvasId: applied.canvas.id, ops: [{ op: "card", key: "auth-flow", title: "Sketch the login flow, v2" }] } }),
+    );
+    toolRunIds.push(update.ingestRunId);
+    expect(update.outcomes).toEqual([{ key: "auth-flow", op: "card", result: "kept", fields: ["text"] }]);
+
+    const read = parseText(await client.callTool({ name: "brain_canvas_read", arguments: { meetingId } }));
+    expect(read.exists).toBe(true);
+    expect(read.items.find((i: any) => i.key === "auth-flow")).toMatchObject({ kind: "card", text: "Login flow: passkeys first", edited: ["text"] });
+    expect(read.items.find((i: any) => i.key === "system")).toMatchObject({ kind: "diagram", labels: expect.arrayContaining(["Recorder", "MCP"]) });
+
+    const bad: any = await client.callTool({ name: "brain_canvas_apply", arguments: { ops: [{ op: "diagram", key: "x", title: "X", mermaid: "flowchart LR\n a --> [[[" }] } });
+    expect(bad.isError).toBe(true);
+    expect(firstText(bad)).toMatch(/mermaid/);
+    const humanRuns = await db.select({ id: ingestRuns.id }).from(ingestRuns).where(eq(ingestRuns.sourceSystem, `mcp-human-${suffix}`));
+    openRunIds.push(...humanRuns.map((r) => r.id));
+  });
+
+  it("refuses brain_canvas_apply in read-only mode and stores nothing", async () => {
+    const { client } = await connectClient({ readOnly: true });
+    const raw: any = await client.callTool({ name: "brain_canvas_apply", arguments: { ops: [{ op: "card", key: "a", title: "A" }] } });
+    expect(raw.isError).toBe(true);
+    expect(firstText(raw)).toMatch(/read-only/);
   });
 });

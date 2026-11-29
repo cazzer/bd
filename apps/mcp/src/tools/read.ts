@@ -1,5 +1,5 @@
-// The five read tools: brain_search, brain_get, brain_neighbors,
-// brain_map, brain_history. Thin handlers — argument parsing is already
+// The read tools: brain_search, brain_get, brain_neighbors, brain_map,
+// brain_history, brain_list, brain_ready, brain_transcript. Thin handlers — argument parsing is already
 // done by the time these run (server.ts validates against `schema`
 // first); each handler calls one `@breakdown/core` function and shapes
 // its result, applying the shared response-size bound (../budget.ts) to
@@ -17,6 +17,11 @@ import {
   getNodeHistory,
   getNodes,
   getStoreSummary,
+  getTranscript,
+  DEFAULT_TRANSCRIPT_LIMIT,
+  MAX_TRANSCRIPT_LIMIT,
+  type Transcript,
+  type TranscriptUtterance,
   getWorkItemReadiness,
   listNodes,
   MAX_ALLOWED_DEPTH,
@@ -34,9 +39,17 @@ import {
   type ReadyWorkItem,
   retrieve,
   type RetrieveOptions,
+  getVocabularySlice,
+  MAX_SLICE_HINT_LENGTH,
+  MAX_SLICE_HINTS,
+  MAX_SLICE_MAX_CHARS,
+  MAX_SLICE_MAX_TERMS,
+  MAX_SLICE_TITLE_LENGTH,
+  MIN_SLICE_MAX_CHARS,
 } from "@breakdown/core";
 import { z } from "zod";
 import { boundResponse } from "../budget.js";
+import { renderUncertain } from "../transcript-marks.js";
 import type { ToolContext, ToolDef } from "../types.js";
 
 /** Same batch ceiling as brain_write/brain_link — see tools/write.ts for the rationale. */
@@ -451,4 +464,116 @@ export const readyTool: ToolDef<typeof readySchema> = {
   },
 };
 
-export const readTools: ToolDef[] = [searchTool, getTool, neighborsTool, mapTool, historyTool, listTool, readyTool];
+// --- brain_transcript ------------------------------------------------------
+
+const transcriptSchema = z.object({
+  meetingId: z.string().uuid().optional(),
+  cursor: z.string().min(1).max(500).optional(),
+  limit: z.number().int().positive().max(MAX_TRANSCRIPT_LIMIT).optional(),
+});
+
+/**
+ * brain_transcript (brain-mcp spec, "Transcript tool"). The response budget
+ * is applied so it never loses an utterance a poller needs:
+ *   - tail (no cursor): bounded newest-first, so the budget drops the
+ *     OLDEST utterances, which a tail read does not promise; the cursor is
+ *     core's (the meeting's newest change), unaffected by what was dropped.
+ *   - changed-since (cursor): core's cursor sits after the last row it
+ *     returned, so dropping any row would skip it forever. Instead the read
+ *     is repeated with half the limit until it fits, and `hasMore` tells
+ *     the caller to keep polling.
+ */
+/** The text with `(?)` after each uncertain word; the entries ride along unchanged. */
+function markUncertain(u: TranscriptUtterance): TranscriptUtterance {
+  return u.uncertain === undefined || u.uncertain.length === 0 ? u : { ...u, text: renderUncertain(u.text, u.uncertain) };
+}
+
+export const transcriptTool: ToolDef<typeof transcriptSchema> = {
+  name: "brain_transcript",
+  description:
+    "Read a live or past meeting transcript written by the breakdown recorder: the meeting (id, title, mode call|solo, status recording|ended, occurred_at, ended_at) and its " +
+    "utterances in spoken order (speaker — 'me' is the person running the recorder; on the call side each voice is 'speaker-1', 'speaker-2', … numbered in the order first heard and stable " +
+    "for the meeting, or 'others' when no voice label was available (older meetings, or before the speaker model loaded) — plus stream, text, occurred_at, ended_at, and final: " +
+    "false means the segment is still being spoken and its text may change). A word the speech engine was unsure of is shown as word(?) in text and listed in " +
+    "`uncertain` [{index, word, offset, duration, score 0-1, clip?}]: clip is a local audio file of about 2 s around the word, deleted after 7 days, so a missing file " +
+    "means it expired. With no meetingId it reads the meeting that started most recently. Without a cursor it returns " +
+    "the newest utterances (up to limit, default " + DEFAULT_TRANSCRIPT_LIMIT + "). To follow a live meeting, pass back the returned cursor on each call: you then receive only " +
+    "utterances created or changed since your last call (a partial that became final comes back with its final text). Find older meetings with brain_list nodeTypes [\"meeting\"].",
+  schema: transcriptSchema,
+  isWrite: false,
+  async handler(ctx: ToolContext, args) {
+    const query = {
+      ...(args.meetingId === undefined ? {} : { meetingId: args.meetingId }),
+      ...(args.cursor === undefined ? {} : { cursor: args.cursor }),
+    };
+    let limit = args.limit ?? DEFAULT_TRANSCRIPT_LIMIT;
+    let result: Transcript = await getTranscript(ctx.db, { ...query, limit });
+
+    const envelope = (kept: TranscriptUtterance[], meta: { truncated: boolean; droppedIds: string[]; shrunkIds: string[] }, hasMore: boolean) => {
+      const notes: string[] = [];
+      if (meta.droppedIds.length > 0) notes.push(`${meta.droppedIds.length} older utterance(s) were dropped to fit the response-size budget; pass a smaller limit to see fewer at a time.`);
+      if (meta.shrunkIds.length > 0) notes.push(`${meta.shrunkIds.length} utterance(s) had oversized text truncated in place; brain_get has the full text.`);
+      if (hasMore && args.cursor !== undefined) notes.push("More changed utterances remain; call again with the returned cursor.");
+      return {
+        meeting: result.meeting,
+        utterances: kept.map(markUncertain),
+        cursor: result.cursor,
+        hasMore,
+        truncated: meta.truncated,
+        ...(notes.length > 0 ? { truncationNote: notes.join(" ") } : {}),
+      };
+    };
+
+    if (args.cursor === undefined) {
+      return boundResponse(
+        [...result.utterances].reverse(),
+        (u) => u.id,
+        (kept, meta) => envelope([...kept].reverse(), meta, result.hasMore || meta.droppedIds.length > 0),
+        ctx.responseCharBudget,
+      );
+    }
+
+    for (;;) {
+      const fits = boundResponse(result.utterances, (u) => u.id, (_kept, meta) => meta.droppedIds.length === 0, ctx.responseCharBudget);
+      if (fits || limit === 1) break;
+      limit = Math.max(1, Math.floor(limit / 2));
+      result = await getTranscript(ctx.db, { ...query, limit });
+    }
+    return boundResponse(result.utterances, (u) => u.id, (kept, meta) => envelope(kept, meta, result.hasMore), ctx.responseCharBudget);
+  },
+};
+
+// --- brain_vocabulary --------------------------------------------------------
+
+/**
+ * Mirrors POST /vocabulary/slice's body for the advertised JSON schema;
+ * core's `resolveVocabularySliceInput` is still the validation of record,
+ * so the tool and the route cannot drift (vocabulary-slice.ts).
+ */
+const vocabularySchema = z.object({
+  meetingId: z.string().min(1).max(64).optional(),
+  title: z.string().max(MAX_SLICE_TITLE_LENGTH).optional(),
+  attendees: z.array(z.object({ email: z.string().min(1).max(254), name: z.string().min(1).max(200).optional() }).strict()).max(100).optional(),
+  hints: z.array(z.string().max(MAX_SLICE_HINT_LENGTH)).max(MAX_SLICE_HINTS).optional(),
+  maxTerms: z.number().int().min(1).max(MAX_SLICE_MAX_TERMS).optional(),
+  maxChars: z.number().int().min(MIN_SLICE_MAX_CHARS).max(MAX_SLICE_MAX_CHARS).optional(),
+});
+
+export const vocabularyTool: ToolDef<typeof vocabularySchema> = {
+  name: "brain_vocabulary",
+  description:
+    "Preview the vocabulary the live recorder will give Whisper for a meeting — exactly what POST /vocabulary/slice answers for the same input. Pass the recorder's meetingId " +
+    "(title and attendees then come from its brain_set_meeting_context node, else the meeting's own title), and/or an explicit title, attendees [{email, name?}], and hints. " +
+    "Returns `prompt` (terms joined by \", \"), `terms` [{term, tier: correction|context|global, reason}], `context` (meetingFound, title, titleFrom, attendeeCount), the caps " +
+    `applied (maxTerms default 24, max ${MAX_SLICE_MAX_TERMS}; maxChars default 400, max ${MAX_SLICE_MAX_CHARS}), how many candidates the caps dropped, and minedAt (when ` +
+    "pnpm ingest:vocabulary last ran). Corrections (brain_correct_transcript) always come first; then mined terms found in nodes matching the meeting; then the most-used recent " +
+    "terms. A mined term can be kept out of every slice by setting excluded: true on its vocabulary_term node.",
+  schema: vocabularySchema,
+  isWrite: false,
+  async handler(ctx: ToolContext, args) {
+    // Bounded by construction (≤ 60 terms, each with a one-line reason), far under the response budget.
+    return { ...(await getVocabularySlice(ctx.db, args, ctx.vocabularyScope ?? {})) };
+  },
+};
+
+export const readTools: ToolDef[] = [searchTool, getTool, neighborsTool, mapTool, historyTool, listTool, readyTool, transcriptTool, vocabularyTool];

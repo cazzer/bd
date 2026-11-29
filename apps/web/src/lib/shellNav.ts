@@ -99,6 +99,7 @@ const UNFILTERED_NAME: Record<Route["view"], string | null> = {
   code: "The code view",
   timeline: "The timeline",
   inbox: "The inbox",
+  canvas: "The canvas",
   board: null,
   roadmap: null,
   search: null,

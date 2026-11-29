@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleIdentifier</key>
+	<string>dev.breakdown.recorder</string>
+	<key>CFBundleName</key>
+	<string>Breakdown Recorder</string>
+	<key>CFBundleDisplayName</key>
+	<string>Breakdown Recorder</string>
+	<key>CFBundleExecutable</key>
+	<string>BreakdownRecorder</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>0.1.0</string>
+	<key>CFBundleVersion</key>
+	<string>1</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>26.0</string>
+	<key>LSUIElement</key>
+	<true/>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Breakdown Recorder transcribes what you say into your breakdown brain while you record a call or a brainstorm. Audio never leaves this Mac and is not saved.</string>
+	<key>NSAudioCaptureUsageDescription</key>
+	<string>Breakdown Recorder transcribes the other people on your call into your breakdown brain while you record a call. Audio never leaves this Mac and is not saved.</string>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>Breakdown Recorder uses on-device speech recognition as a fallback while its Whisper model downloads.</string>
+	<key>NSAppTransportSecurity</key>
+	<dict>
+		<key>NSAllowsLocalNetworking</key>
+		<true/>
+	</dict>
+</dict>
+</plist>

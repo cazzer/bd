@@ -24,10 +24,16 @@ import {
   InvalidNodeInputError,
   InvalidRetrievalOptionError,
   InvalidViewError,
+  InvalidTranscriptQueryError,
   InvalidWorkItemError,
   InvalidCheckoutPathError,
   BeadsProjectConflictError,
   InvalidInboxItemError,
+  InvalidMeetingContextError,
+  InvalidCanvasOpError,
+  InvalidCanvasRequestError,
+  InvalidTranscriptCorrectionError,
+  InvalidVocabularySliceError,
   InboxItemNotThisSessionError,
   InvalidHangarSessionError,
   HangarSessionNotClaimedByError,
@@ -262,8 +268,42 @@ export function mapError(toolName: string, err: unknown): CallToolResult {
   }
 
   // --- Views (brain_write of a view) ---
+  if (err instanceof InvalidTranscriptQueryError) {
+    return actionable(
+      err,
+      err.field === "meetingId"
+        ? "Omit meetingId to read the latest meeting, or brain_list with nodeTypes [\"meeting\"] to find one, then retry."
+        : err.field === "cursor"
+          ? "Pass a cursor exactly as a previous brain_transcript answer returned it, or omit it to read the latest utterances."
+          : "Fix that argument and retry.",
+    );
+  }
   if (err instanceof InvalidViewError) {
     return actionable(err, "Fix that field on the named item and retry; nothing from this call was persisted. renderer is one of graph, feed, code, timeline, board; filter is an object of brain_list options (nodeTypes, sourceSystems, updatedSince, where) without limit or cursor.");
+  }
+
+  // --- Transcription vocabulary (brain_correct_transcript, brain_set_meeting_context, brain_vocabulary, brain_write of those types) ---
+  if (err instanceof InvalidTranscriptCorrectionError) {
+    return actionable(err, "Nothing was persisted. utteranceId is an utterance node id (brain_transcript or brain_search returns them) whose text contains heard; heard and meant are 1-100 characters and differ.");
+  }
+  if (err instanceof InvalidMeetingContextError) {
+    return actionable(err, "Nothing was persisted. meetingId is the recorder's meeting id or the meeting's node id; attendees are [{email, name?}] (at most 100); speakers map a speaker label to {name, email?}; at least one of calendarTitle, attendees, speakers must remain.");
+  }
+  if (err instanceof InvalidVocabularySliceError) {
+    return actionable(err, "Fix that field and retry: meetingId is a UUID; maxTerms is 1-60; maxChars is 50-1000; attendees are [{email, name?}]; hints are at most 20 strings.");
+  }
+
+  // --- Live canvas (brain_canvas_read, brain_canvas_apply) ---
+  if (err instanceof InvalidCanvasOpError) {
+    return actionable(
+      err,
+      err.field === "mermaid"
+        ? "Nothing was stored. Fix the mermaid source of that diagram op (flowchart, sequence, class, state and er are supported) and resend the whole batch."
+        : "Nothing was stored. Fix that op and resend the whole batch: keys are 1-64 letters, digits, '.', '_' or '-'; each op holds only its own fields; x and y go together.",
+    );
+  }
+  if (err instanceof InvalidCanvasRequestError) {
+    return actionable(err, "Nothing was stored. Omit canvasId and meetingId to use the latest meeting's board, or pass a canvas id that brain_canvas_read or brain_canvas_apply returned.");
   }
 
   // --- Event time (brain_write of any node) ---
