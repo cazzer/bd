@@ -20,13 +20,13 @@
 
 ## 4. Web
 
-- [ ] 4.1 `server/canvas-live.ts` (LISTEN client, reconnect) and `routers/canvas.ts` (`canvasOpen`, `canvasEvents`, `canvasSave` with the version merge), started and stopped in `index.ts`
-- [ ] 4.2 Fonts: `excalidrawAssets` Vite plugin, asset path, pnpm patch for the fallback URL (decision 9)
-- [ ] 4.3 `CanvasView.tsx` + route `/canvas`: load, live reconcile, debounced save, spec embeddable render/edit, scroll to agent changes
-- [ ] 4.4 Tests: save merge rule, subscription yields on notify, route parse/format
+- [x] 4.1 `server/canvas-live.ts` (LISTEN client, reconnect) and `routers/canvas.ts` (`canvasOpen`, `canvasEvents`, `canvasSave` with the version merge), started and stopped in `index.ts`
+- [x] 4.2 Fonts: `excalidrawAssets` Vite plugin, asset path, pnpm patch for the fallback URL (decision 9)
+- [x] 4.3 `CanvasView.tsx` + route `/canvas`: load, live reconcile, debounced save, spec embeddable render/edit, scroll to agent changes
+- [x] 4.4 Tests: save merge rule, subscription yields on notify, route parse/format
 
 ## 5. Brainstorm mode and verification
 
-- [ ] 5.1 `.claude/skills/brainstorm/SKILL.md` and a CLAUDE.md line
-- [ ] 5.2 Playwright check: ops land live from a separate process; a hand edit survives an agent update; `brain_canvas_read` returns the edit; zero non-loopback requests and zero CSP errors
-- [ ] 5.3 `pnpm check` green (apart from the known `startup.test.ts` failure)
+- [x] 5.1 `.claude/skills/brainstorm/SKILL.md` and a CLAUDE.md line
+- [x] 5.2 Playwright check: ops land live from a separate process; a hand edit survives an agent update; `brain_canvas_read` returns the edit; zero non-loopback requests and zero CSP errors
+- [x] 5.3 `pnpm check` green (apart from the known `startup.test.ts` failure)

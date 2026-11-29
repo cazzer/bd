@@ -43,6 +43,9 @@ export const BOARD_VIEW_PATH = "/board";
 /** The inbox view (inbox.ts in core). `parseRoute` also accepts it with one trailing slash. */
 export const INBOX_VIEW_PATH = "/inbox";
 
+/** The brainstorm canvas (add-live-canvas). `parseRoute` also accepts it with one trailing slash. */
+export const CANVAS_VIEW_PATH = "/canvas";
+
 /** The force-graph view: the submitted query, the node-type filters it was submitted with, and the selected node. `null`/`[]` mean absent. */
 export interface GraphRoute {
   view: "graph";
@@ -118,8 +121,14 @@ export interface InboxRoute {
   source?: string | null;
 }
 
+/** The brainstorm canvas (add-live-canvas): a `canvas` node id, or `null` for the latest recorder meeting's board. */
+export interface CanvasRoute {
+  view: "canvas";
+  canvasId: string | null;
+}
+
 /** Every addressable view. A future view widens this union. */
-export type Route = GraphRoute | FeedRoute | CodeRoute | TimelineRoute | BoardRoute | InboxRoute;
+export type Route = GraphRoute | FeedRoute | CodeRoute | TimelineRoute | BoardRoute | InboxRoute | CanvasRoute;
 
 /** `s` trimmed, or `null` when it is missing or whitespace-only — mirrors `runSearch`'s own trim, so `?q=%20` and no `q` at all mean the same thing. */
 function nonEmpty(s: string | null): string | null {
@@ -240,6 +249,9 @@ export function parseRoute(pathname: string, search: string): Route | null {
     const source = nonEmpty(params.get("source"));
     return source === null ? { view: "inbox", item: nonEmpty(params.get("item")) } : { view: "inbox", item: nonEmpty(params.get("item")), source };
   }
+  if (path === CANVAS_VIEW_PATH) {
+    return { view: "canvas", canvasId: nonEmpty(new URLSearchParams(search).get("canvas")) };
+  }
   return null;
 }
 
@@ -272,6 +284,8 @@ export function formatRoute(route: Route): string {
       const query = params.toString();
       return query === "" ? INBOX_VIEW_PATH : `${INBOX_VIEW_PATH}?${query}`;
     }
+    case "canvas":
+      return route.canvasId === null ? CANVAS_VIEW_PATH : `${CANVAS_VIEW_PATH}?${new URLSearchParams({ canvas: route.canvasId }).toString()}`;
   }
 }
 

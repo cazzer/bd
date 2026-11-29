@@ -73,6 +73,10 @@ const BoardView = lazy(async () => ({ default: (await import("./components/Board
 // The inbox: lazy like the board.
 const InboxView = lazy(async () => ({ default: (await import("./components/InboxView.js")).InboxView }));
 
+// The brainstorm canvas (add-live-canvas): lazy for its size — Excalidraw is
+// megabytes no other view should pay for.
+const CanvasView = lazy(async () => ({ default: (await import("./components/CanvasView.js")).CanvasView }));
+
 const LOADING_VIEW = (
   <main className="flex h-dvh w-screen items-center justify-center">
     <p className="text-sm text-fg-muted">Loading…</p>
@@ -152,6 +156,12 @@ function renderView(route: Route) {
       return (
         <Suspense fallback={LOADING_VIEW}>
           <InboxView key="inbox" item={route.item} source={route.source ?? null} />
+        </Suspense>
+      );
+    case "canvas":
+      return (
+        <Suspense fallback={LOADING_VIEW}>
+          <CanvasView key={`canvas:${route.canvasId ?? "latest"}`} canvasId={route.canvasId} />
         </Suspense>
       );
   }

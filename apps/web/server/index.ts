@@ -23,6 +23,7 @@ import { createDb, createPool, DatabaseUrlNotSetError, resolveDatabaseUrl } from
 import { createServer } from "node:http";
 import { createHTTPHandler } from "@trpc/server/adapters/standalone";
 import { createBeadsWatcher } from "./beads-watcher.js";
+import { createCanvasLive } from "./canvas-live.js";
 import { parseReadOnly } from "./config.js";
 import { createContextFactory } from "./context.js";
 import { createRequestDispatcher } from "./dispatch.js";
@@ -76,6 +77,9 @@ async function main(): Promise<void> {
   const watcher = createBeadsWatcher({ db });
   const shutdown = new AbortController();
   await watcher.start();
+  // Live boards (add-live-canvas): one LISTEN connection for scene writes from any process.
+  const canvasLive = createCanvasLive({ pool });
+  await canvasLive.start();
 
   // BRAIN_READ_ONLY refuses the review decision (the server's one tracker
   // write) the way apps/mcp refuses its write tools.
@@ -90,6 +94,7 @@ async function main(): Promise<void> {
       herdrJson: createHerdrJsonRunner(),
       herdrSocket: resolveHerdrSocket(),
       sessionCwd: resolveSessionCwd(),
+      canvasLive,
     }),
     basePath: "/trpc/",
   });
@@ -115,6 +120,7 @@ async function main(): Promise<void> {
         const stopping = watcher.stop();
         shutdown.abort();
         await stopping;
+        await canvasLive.stop();
         server.close();
         server.closeAllConnections();
         await pool.end();
