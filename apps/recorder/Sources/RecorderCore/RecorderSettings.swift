@@ -18,9 +18,12 @@ public struct RecorderSettings: Codable, Sendable, Equatable {
     public var vocabulary: VocabularySettings?
     /// Uncertain-word threshold and clips (transcript-word-confidence).
     public var uncertainty: UncertaintySettings?
+    /// Client token for a brain that is not a loopback peer (recorder-token-auth).
+    public var token: String?
 
     public init(diarizer: String? = nil, voiceProcessing: Bool? = nil, segmentation: SegmentationSettings? = nil,
-                vocabulary: VocabularySettings? = nil, uncertainty: UncertaintySettings? = nil) {
+                vocabulary: VocabularySettings? = nil, uncertainty: UncertaintySettings? = nil, token: String? = nil) {
+        self.token = token
         self.diarizer = diarizer
         self.voiceProcessing = voiceProcessing
         self.segmentation = segmentation
@@ -28,7 +31,7 @@ public struct RecorderSettings: Codable, Sendable, Equatable {
         self.uncertainty = uncertainty
     }
 
-    private enum CodingKeys: String, CodingKey { case diarizer, voiceProcessing, segmentation, vocabulary, uncertainty }
+    private enum CodingKeys: String, CodingKey { case diarizer, voiceProcessing, segmentation, vocabulary, uncertainty, token }
 
     /// Lenient per key: one bad key keeps its default without discarding the rest.
     public init(from decoder: Decoder) throws {
@@ -38,6 +41,7 @@ public struct RecorderSettings: Codable, Sendable, Equatable {
         segmentation = try? c.decodeIfPresent(SegmentationSettings.self, forKey: .segmentation)
         vocabulary = try? c.decodeIfPresent(VocabularySettings.self, forKey: .vocabulary)
         uncertainty = try? c.decodeIfPresent(UncertaintySettings.self, forKey: .uncertainty)
+        token = try? c.decodeIfPresent(String.self, forKey: .token)
     }
 
     public static func decode(_ data: Data) -> RecorderSettings {

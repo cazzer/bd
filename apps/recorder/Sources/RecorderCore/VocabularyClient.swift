@@ -33,10 +33,12 @@ public struct VocabularyClient: Sendable {
 
     public let endpoint: URL
     public let timeout: TimeInterval
+    public let token: String?
     private let fetch: Fetch
 
-    public init(endpoint: URL, timeout: TimeInterval = 1, fetch: Fetch? = nil) {
+    public init(endpoint: URL, timeout: TimeInterval = 1, token: String? = nil, fetch: Fetch? = nil) {
         self.endpoint = endpoint
+        self.token = token
         self.timeout = timeout
         self.fetch = fetch ?? { request in try await URLSession.shared.data(for: request) }
     }
@@ -54,6 +56,7 @@ public struct VocabularyClient: Sendable {
         var request = URLRequest(url: endpoint, timeoutInterval: timeout)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        RecorderAuth.authorize(&request, token: token)
         request.httpBody = try JSONSerialization.data(withJSONObject: [
             "meetingId": meetingId.uuidString.lowercased(), "maxTerms": maxTerms, "maxChars": maxChars,
         ])
@@ -70,6 +73,7 @@ public struct VocabularyClient: Sendable {
             return try await group.next()!
         }
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        if RecorderAuth.isUnauthorized(status) { throw RecorderError("vocabulary slice needs a token (HTTP \(status))") }
         guard status == 200 else { throw RecorderError("vocabulary slice answered \(status)") }
         return try JSONDecoder().decode(VocabularySlice.self, from: data).terms.map(\.term)
     }

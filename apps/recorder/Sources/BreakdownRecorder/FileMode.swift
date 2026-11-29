@@ -9,6 +9,8 @@
 //   BreakdownRecorder --replay-mic <file> --replay-system <file> [same options]
 //   [--settings <file>] reads another settings file instead of the app's,
 //   to compare segmentation thresholds side by side.
+//   [--token <t>] (else BREAKDOWN_TOKEN, else `token` in the settings file)
+//   authorizes against a brain that is not a loopback peer.
 //   [--no-vocabulary] skips the brain's /vocabulary/slice (the fallback
 //   list from settings is used); [--keep-clips] writes uncertain-word clips
 //   to the app's clips folder instead of a temporary one removed at exit,
@@ -120,7 +122,7 @@ enum FileMode {
         let vocabulary = MeetingVocabulary(
             meetingId: meeting.id,
             config: VocabularyConfig.resolved(settings, legacyFile: Paths.legacyVocabulary),
-            client: args.contains("--no-vocabulary") ? nil : VocabularyClient(endpoint: VocabularyClient.endpoint(forIngest: ingest.url)),
+            client: args.contains("--no-vocabulary") ? nil : VocabularyClient(endpoint: VocabularyClient.endpoint(forIngest: ingest.url), token: ingest.token),
             apply: { terms in
                 await engines.setVocabulary(terms)
                 note("[vocabulary → \(terms.count) terms\(terms.isEmpty ? "" : ": " + terms.prefix(8).joined(separator: ", "))]")

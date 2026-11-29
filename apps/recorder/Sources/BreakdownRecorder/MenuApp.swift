@@ -175,7 +175,7 @@ final class RecorderController: NSObject, NSApplicationDelegate {
         let vocabulary = MeetingVocabulary(
             meetingId: state.id,
             config: VocabularyConfig.resolved(settings, legacyFile: Paths.legacyVocabulary),
-            client: VocabularyClient(endpoint: VocabularyClient.endpoint(forIngest: ingest.url)),
+            client: VocabularyClient(endpoint: VocabularyClient.endpoint(forIngest: ingest.url), token: ingest.token),
             apply: { terms in await engines.setVocabulary(terms) },
             onNote: { NSLog("[recorder] %@", $0) }
         )
@@ -267,7 +267,9 @@ final class RecorderController: NSObject, NSApplicationDelegate {
     }
 
     private func show(_ status: DeliveryStatus) {
-        if let problem = status.problem {
+        if status.needsToken {
+            deliveryLine.title = "Brain: needs a token — \(status.problem ?? "set \"token\" in settings.json")"
+        } else if let problem = status.problem {
             deliveryLine.title = "Brain: delivery paused — \(problem)"
         } else {
             deliveryLine.title = "Brain: \(status.delivered) utterance(s) saved"

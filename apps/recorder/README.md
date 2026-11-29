@@ -90,6 +90,18 @@ A value that's missing, the wrong type, or out of range (pause 0.3-10, sentence 
 
 **Edit settings…** in the menu opens the file (created as `{}` if missing). Changes apply to the next recording; the clip sweep and engine start-up read it at launch. `--diarizer <name|off>` and `--no-voice-processing` override it for one run, and replay takes `--settings <file>` to try another file.
 
+## A brain on another host
+
+The recorder talks to one server for ingest and vocabulary: `--ingest-url`, else `BREAKDOWN_INGEST_URL`, else `http://127.0.0.1:5320/ingest/recorder`. The slice is read from the same origin.
+
+A server on this Mac, reached over loopback, needs no token. One that is not a loopback peer (docker compose, a tailnet host) admits clients by token. Mint one on the brain's host:
+
+```bash
+pnpm -s client-token create recorder --scope agent
+```
+
+Give it to the recorder with `--token`, else `BREAKDOWN_TOKEN`, else `"token"` in `settings.json`. The menu-bar app doesn't see your shell's environment, so for the app use the settings file, and keep it private (`chmod 600`). The token is sent as `Authorization: Bearer` only when set, and is never logged. If the server answers 401 or 403, the menu shows **Brain: needs a token** and the unsent text waits until a delivery succeeds.
+
 ## Permissions
 
 macOS asks once each for **Microphone** and **System Audio Recording**.
