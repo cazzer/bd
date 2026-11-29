@@ -18,9 +18,13 @@
   },
   "dependencies": {
     "@breakdown/db": "workspace:*",
-    "drizzle-orm": "0.45.2"
+    "@excalidraw/mermaid-to-excalidraw": "3.6.0",
+    "drizzle-orm": "0.45.2",
+    "fractional-indexing": "3.2.0",
+    "jsdom": "30.1.2"
   },
   "devDependencies": {
+    "@types/jsdom": "30.0.0",
     "tsx": "4.23.13",
     "typescript": "5.9.3"
   }

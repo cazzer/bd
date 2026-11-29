@@ -28,6 +28,8 @@ import {
   InvalidWorkItemError,
   InvalidInboxItemError,
   InvalidMeetingContextError,
+  InvalidCanvasOpError,
+  InvalidCanvasRequestError,
   InvalidTranscriptCorrectionError,
   InvalidVocabularySliceError,
   KnowledgeStoreError,
@@ -222,6 +224,19 @@ export function mapError(toolName: string, err: unknown): CallToolResult {
   }
   if (err instanceof InvalidVocabularySliceError) {
     return actionable(err, "Fix that field and retry: meetingId is a UUID; maxTerms is 1-60; maxChars is 50-1000; attendees are [{email, name?}]; hints are at most 20 strings.");
+  }
+
+  // --- Live canvas (brain_canvas_read, brain_canvas_apply) ---
+  if (err instanceof InvalidCanvasOpError) {
+    return actionable(
+      err,
+      err.field === "mermaid"
+        ? "Nothing was stored. Fix the mermaid source of that diagram op (flowchart, sequence, class, state and er are supported) and resend the whole batch."
+        : "Nothing was stored. Fix that op and resend the whole batch: keys are 1-64 letters, digits, '.', '_' or '-'; each op holds only its own fields; x and y go together.",
+    );
+  }
+  if (err instanceof InvalidCanvasRequestError) {
+    return actionable(err, "Nothing was stored. Omit canvasId and meetingId to use the latest meeting's board, or pass a canvas id that brain_canvas_read or brain_canvas_apply returned.");
   }
 
   // --- Event time (brain_write of any node) ---

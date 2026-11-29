@@ -137,7 +137,7 @@ describe("tool listing", () => {
     const { client } = await connectClient();
     const { tools } = await client.listTools();
     const names = tools.map((t) => t.name).sort();
-    expect(names).toEqual(["brain_correct_transcript", "brain_get", "brain_history", "brain_link", "brain_list", "brain_map", "brain_merge", "brain_neighbors", "brain_ready", "brain_search", "brain_set_meeting_context", "brain_transcript", "brain_update_work_item", "brain_vocabulary", "brain_write"]);
+    expect(names).toEqual(["brain_canvas_apply", "brain_canvas_read", "brain_correct_transcript", "brain_get", "brain_history", "brain_link", "brain_list", "brain_map", "brain_merge", "brain_neighbors", "brain_ready", "brain_search", "brain_set_meeting_context", "brain_transcript", "brain_update_work_item", "brain_vocabulary", "brain_write"]);
     for (const tool of tools) {
       expect(tool.inputSchema.type).toBe("object");
     }
@@ -675,7 +675,7 @@ describe("read-only mode", () => {
     const { client } = await connectClient({ readOnly: true });
     const { tools } = await client.listTools();
     const names = tools.map((t) => t.name).sort();
-    expect(names).toEqual(["brain_get", "brain_history", "brain_list", "brain_map", "brain_neighbors", "brain_ready", "brain_search", "brain_transcript", "brain_vocabulary"]);
+    expect(names).toEqual(["brain_canvas_read", "brain_get", "brain_history", "brain_list", "brain_map", "brain_neighbors", "brain_ready", "brain_search", "brain_transcript", "brain_vocabulary"]);
   });
 
   it("refuses brain_write with an explanatory error and persists nothing", async () => {
@@ -1314,5 +1314,69 @@ describe("brain_ready under a tight response budget", () => {
     expect(report.truncationNote).toMatch(/blockedLimit/);
     expect(report.truncationNote).not.toMatch(/readyLimit/);
     for (const b of report.blocked) expect(b.kind).toBeUndefined();
+  });
+});
+
+describe("brain_canvas_read / brain_canvas_apply", () => {
+  it("draws on the latest meeting's board, keeps a hand edit on update, and reads that edit back (spec: canvas tools)", async () => {
+    const suffix = uniqueSuffix();
+    const rec = `mcp-rec-${suffix}`;
+    const canvas = `mcp-canvas-${suffix}`;
+    usedSourceSystems.push(rec, canvas);
+    const meetingUuid = randomUUID();
+    const { meetingId } = await writeRecorderBatch(db, { meeting: { id: meetingUuid, mode: "solo", status: "recording", occurred_at: "2001-02-03T10:00:00Z" }, utterances: [] }, { sourceSystem: rec });
+    const canvasScope = { canvasSourceSystem: canvas, recorderSourceSystem: rec, humanSourceSystem: `mcp-human-${suffix}` };
+    const { client } = await connectClient({ canvasScope });
+
+    const empty = parseText(await client.callTool({ name: "brain_canvas_read", arguments: {} }));
+    expect(empty).toMatchObject({ exists: false, items: [], person: [] });
+    expect(empty.canvas.meetingId).toBe(meetingId);
+
+    const applied = parseText(
+      await client.callTool({
+        name: "brain_canvas_apply",
+        arguments: {
+          ops: [
+            { op: "card", key: "auth-flow", title: "Sketch the login flow" },
+            { op: "card", key: "rate-limit", title: "Rate-limit the API", color: "red" },
+            { op: "diagram", key: "system", title: "System", mermaid: "flowchart LR\n  a[Recorder] --> b(MCP)" },
+          ],
+        },
+      }),
+    );
+    toolRunIds.push(applied.ingestRunId);
+    expect(applied.created).toBe(true);
+    expect(applied.outcomes.map((o: any) => o.result)).toEqual(["created", "created", "created"]);
+    expect(applied.canvas.url).toMatch(/\/canvas\?canvas=/);
+
+    // The person retypes a card in the browser (what canvasSave stores).
+    const { readCanvas, saveCanvasScene } = await import("@breakdown/core");
+    const scene = (await readCanvas(db, { canvasId: applied.canvas.id }, canvasScope)).elements;
+    const edited = scene.map((e) => (e.id === "bd:auth-flow:text" ? { ...e, originalText: "Login flow: passkeys first", text: "Login flow: passkeys first", version: e.version + 1 } : e));
+    await saveCanvasScene(db, applied.canvas.id, edited, canvasScope);
+
+    const update = parseText(
+      await client.callTool({ name: "brain_canvas_apply", arguments: { canvasId: applied.canvas.id, ops: [{ op: "card", key: "auth-flow", title: "Sketch the login flow, v2" }] } }),
+    );
+    toolRunIds.push(update.ingestRunId);
+    expect(update.outcomes).toEqual([{ key: "auth-flow", op: "card", result: "kept", fields: ["text"] }]);
+
+    const read = parseText(await client.callTool({ name: "brain_canvas_read", arguments: { meetingId } }));
+    expect(read.exists).toBe(true);
+    expect(read.items.find((i: any) => i.key === "auth-flow")).toMatchObject({ kind: "card", text: "Login flow: passkeys first", edited: ["text"] });
+    expect(read.items.find((i: any) => i.key === "system")).toMatchObject({ kind: "diagram", labels: expect.arrayContaining(["Recorder", "MCP"]) });
+
+    const bad: any = await client.callTool({ name: "brain_canvas_apply", arguments: { ops: [{ op: "diagram", key: "x", title: "X", mermaid: "flowchart LR\n a --> [[[" }] } });
+    expect(bad.isError).toBe(true);
+    expect(firstText(bad)).toMatch(/mermaid/);
+    const humanRuns = await db.select({ id: ingestRuns.id }).from(ingestRuns).where(eq(ingestRuns.sourceSystem, `mcp-human-${suffix}`));
+    openRunIds.push(...humanRuns.map((r) => r.id));
+  });
+
+  it("refuses brain_canvas_apply in read-only mode and stores nothing", async () => {
+    const { client } = await connectClient({ readOnly: true });
+    const raw: any = await client.callTool({ name: "brain_canvas_apply", arguments: { ops: [{ op: "card", key: "a", title: "A" }] } });
+    expect(raw.isError).toBe(true);
+    expect(firstText(raw)).toMatch(/read-only/);
   });
 });

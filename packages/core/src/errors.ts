@@ -678,3 +678,28 @@ export class InvalidMeetingContextError extends KnowledgeStoreError {
     super(`invalid meeting context${itemLabel === undefined ? "" : ` ${itemLabel}`}: ${field} (got ${JSON.stringify(value)}) ${reason}`);
   }
 }
+
+// --- Live canvas (add-live-canvas) ------------------------------------
+
+/** A canvas op broke the op contract; names the op's position, its key, and the field. Nothing was stored. */
+export class InvalidCanvasOpError extends KnowledgeStoreError {
+  constructor(
+    readonly opIndex: number,
+    readonly key: string | undefined,
+    readonly field: string,
+    reason: string,
+  ) {
+    super(`invalid canvas op ops[${opIndex}]${key === undefined ? "" : ` (key ${JSON.stringify(key)})`}: ${field} ${reason}`);
+  }
+}
+
+/** A canvas was named that does not exist or is not a canvas, or a scene save broke its limits. Nothing was stored. */
+export class InvalidCanvasRequestError extends KnowledgeStoreError {
+  constructor(
+    readonly field: string,
+    readonly value: unknown,
+    reason: string,
+  ) {
+    super(`invalid canvas request: ${field} (got ${JSON.stringify(value)?.slice(0, 120)}) ${reason}`);
+  }
+}

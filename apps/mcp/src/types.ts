@@ -1,7 +1,7 @@
 // Shared shapes for the tool layer. Kept separate from server.ts so
 // tools/*.ts never needs to import the SDK's low-level Server type.
 
-import type { VocabularySliceOptions } from "@breakdown/core";
+import type { CanvasStoreOptions, VocabularySliceOptions } from "@breakdown/core";
 import type { Database } from "@breakdown/db";
 import type { z } from "zod";
 
@@ -20,6 +20,8 @@ export interface ToolContext {
   actor: () => string | undefined;
   /** Tests only: narrows brain_vocabulary's reads (server.ts CreateServerOptions). */
   vocabularyScope?: VocabularySliceOptions;
+  /** Tests only: narrows the canvas tools to their own boards, meetings and runs (server.ts CreateServerOptions). */
+  canvasScope?: CanvasStoreOptions;
 }
 
 /**

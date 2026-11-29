@@ -44,6 +44,8 @@ export {
   InvalidVocabularySliceError,
   InvalidTranscriptCorrectionError,
   InvalidMeetingContextError,
+  InvalidCanvasOpError,
+  InvalidCanvasRequestError,
 } from "./errors.js";
 
 // `asPgError`/`PgErrorLike` are re-exported (not just used internally) so
@@ -683,3 +685,5 @@ export {
   type SetMeetingContextResult,
   type SpeakerName,
 } from "./meeting-context.js";
+
+export * from "./canvas/index.js";
