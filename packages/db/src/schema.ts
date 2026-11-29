@@ -1,6 +1,7 @@
 import { sql } from "drizzle-orm";
 import {
   type AnyPgColumn,
+  bigint,
   bigserial,
   check,
   customType,
@@ -521,4 +522,24 @@ export const relayCheckIns = pgTable("relay_check_ins", {
   lastSeenAt: timestamp("last_seen_at", { withTimezone: true }).notNull().defaultNow(),
   version: text("version"),
   intervalS: integer("interval_s").notNull().default(30),
+});
+
+/**
+ * The Excalidraw scene of a `canvas` node (add-live-canvas, design.md
+ * decision 1). A side table, not node metadata: every drag rewrites the
+ * elements, and a full-snapshot revision per drag would bury the board's
+ * real history. The node's `content` holds a markdown summary instead,
+ * written only when the summary changes, so revisions record content.
+ *
+ * `version` increases on every write. A hand-written trigger (migration
+ * 0012) announces each write with `pg_notify('canvas_scene', ...)`, which
+ * is how the web server hears about writes the MCP process made.
+ */
+export const canvasScenes = pgTable("canvas_scenes", {
+  nodeId: uuid("node_id")
+    .primaryKey()
+    .references(() => nodes.id, { onDelete: "cascade" }),
+  elements: jsonb("elements").notNull().default(sql`'[]'::jsonb`),
+  version: bigint("version", { mode: "number" }).notNull().default(0),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
 });

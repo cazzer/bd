@@ -42,6 +42,8 @@ export {
   InboxItemSessionEndedError,
   InvalidViewError,
   InvalidEventTimeError,
+  InvalidRecorderBatchError,
+  InvalidTranscriptQueryError,
   InvalidVocabularySliceError,
   InvalidTranscriptCorrectionError,
   InvalidMeetingContextError,
@@ -64,6 +66,8 @@ export {
   RelayActionPendingError,
   RelayActionNotFoundError,
   RelayActionNotClaimedByError,
+  InvalidCanvasOpError,
+  InvalidCanvasRequestError,
 } from "./errors.js";
 
 // `asPgError`/`PgErrorLike` are re-exported (not just used internally) so
@@ -696,6 +700,41 @@ export {
   type WorkSignal,
 } from "./work-context.js";
 
+// Meeting transcripts (add-meeting-recorder): the meeting/utterance contract,
+// the recorder's batch write, and the transcript read. See meetings.ts.
+export {
+  MEETING_NODE_TYPE,
+  UTTERANCE_NODE_TYPE,
+  RECORDER_SOURCE_SYSTEM,
+  RECORDER_ACTOR,
+  MEETING_MODES,
+  MEETING_STATUSES,
+  UTTERANCE_STREAMS,
+  MAX_RECORDER_BATCH_UTTERANCES,
+  MAX_UTTERANCE_TEXT_LENGTH,
+  MAX_SPEAKER_LENGTH,
+  SEGMENT_KEY_PATTERN,
+  DEFAULT_TRANSCRIPT_LIMIT,
+  MAX_TRANSCRIPT_LIMIT,
+  meetingExternalId,
+  utteranceExternalId,
+  normalizeRecorderBatch,
+  writeRecorderBatch,
+  getTranscript,
+  type MeetingMode,
+  type MeetingStatus,
+  type UtteranceStream,
+  type RecorderBatch,
+  type RecorderMeetingInput,
+  type RecorderUtteranceInput,
+  type WriteRecorderBatchOptions,
+  type WriteRecorderBatchResult,
+  type TranscriptQuery,
+  type Transcript,
+  type TranscriptMeeting,
+  type TranscriptUtterance,
+} from "./meetings.js";
+
 export {
   collectTermKeys,
   DEFAULT_TERM_THRESHOLDS,
@@ -947,3 +986,5 @@ export {
   type RelayLiveness,
   type RelayStatus,
 } from "./relay.js";
+
+export * from "./canvas/index.js";

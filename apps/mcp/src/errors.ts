@@ -24,11 +24,14 @@ import {
   InvalidNodeInputError,
   InvalidRetrievalOptionError,
   InvalidViewError,
+  InvalidTranscriptQueryError,
   InvalidWorkItemError,
   InvalidCheckoutPathError,
   BeadsProjectConflictError,
   InvalidInboxItemError,
   InvalidMeetingContextError,
+  InvalidCanvasOpError,
+  InvalidCanvasRequestError,
   InvalidTranscriptCorrectionError,
   InvalidVocabularySliceError,
   InboxItemNotThisSessionError,
@@ -265,6 +268,16 @@ export function mapError(toolName: string, err: unknown): CallToolResult {
   }
 
   // --- Views (brain_write of a view) ---
+  if (err instanceof InvalidTranscriptQueryError) {
+    return actionable(
+      err,
+      err.field === "meetingId"
+        ? "Omit meetingId to read the latest meeting, or brain_list with nodeTypes [\"meeting\"] to find one, then retry."
+        : err.field === "cursor"
+          ? "Pass a cursor exactly as a previous brain_transcript answer returned it, or omit it to read the latest utterances."
+          : "Fix that argument and retry.",
+    );
+  }
   if (err instanceof InvalidViewError) {
     return actionable(err, "Fix that field on the named item and retry; nothing from this call was persisted. renderer is one of graph, feed, code, timeline, board; filter is an object of brain_list options (nodeTypes, sourceSystems, updatedSince, where) without limit or cursor.");
   }
@@ -278,6 +291,19 @@ export function mapError(toolName: string, err: unknown): CallToolResult {
   }
   if (err instanceof InvalidVocabularySliceError) {
     return actionable(err, "Fix that field and retry: meetingId is a UUID; maxTerms is 1-60; maxChars is 50-1000; attendees are [{email, name?}]; hints are at most 20 strings.");
+  }
+
+  // --- Live canvas (brain_canvas_read, brain_canvas_apply) ---
+  if (err instanceof InvalidCanvasOpError) {
+    return actionable(
+      err,
+      err.field === "mermaid"
+        ? "Nothing was stored. Fix the mermaid source of that diagram op (flowchart, sequence, class, state and er are supported) and resend the whole batch."
+        : "Nothing was stored. Fix that op and resend the whole batch: keys are 1-64 letters, digits, '.', '_' or '-'; each op holds only its own fields; x and y go together.",
+    );
+  }
+  if (err instanceof InvalidCanvasRequestError) {
+    return actionable(err, "Nothing was stored. Omit canvasId and meetingId to use the latest meeting's board, or pass a canvas id that brain_canvas_read or brain_canvas_apply returned.");
   }
 
   // --- Event time (brain_write of any node) ---

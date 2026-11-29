@@ -49,6 +49,8 @@ export const INBOX_VIEW_PATH = "/inbox";
 
 /** The search results view (search-results-view). `parseRoute` also accepts it with one trailing slash. */
 export const SEARCH_VIEW_PATH = "/search";
+/** The brainstorm canvas (add-live-canvas). `parseRoute` also accepts it with one trailing slash. */
+export const CANVAS_VIEW_PATH = "/canvas";
 
 /** The force-graph view: the submitted query, the node-type filters it was submitted with, and the selected node. `null`/`[]` mean absent. */
 export interface GraphRoute {
@@ -163,8 +165,16 @@ export interface SearchRoute {
   reviewsOnly: boolean;
 }
 
+/** The brainstorm canvas (add-live-canvas): a `canvas` node id, or `null` for the latest recorder meeting's board. */
+export interface CanvasRoute {
+  view: "canvas";
+  canvasId: string | null;
+  /** Carried, not filtered by (see `GraphRoute.projects`). */
+  projects: string[];
+}
+
 /** Every addressable view. A future view widens this union. */
-export type Route = GraphRoute | FeedRoute | CodeRoute | TimelineRoute | BoardRoute | RoadmapRoute | InboxRoute | SearchRoute;
+export type Route = GraphRoute | FeedRoute | CodeRoute | TimelineRoute | BoardRoute | RoadmapRoute | InboxRoute | SearchRoute | CanvasRoute;
 
 /** `s` trimmed, or `null` when it is missing or whitespace-only — mirrors `runSearch`'s own trim, so `?q=%20` and no `q` at all mean the same thing. */
 function nonEmpty(s: string | null): string | null {
@@ -316,6 +326,10 @@ export function parseRoute(pathname: string, search: string): Route | null {
     const projects = projectsFrom(params);
     return source === null ? { view: "inbox", item, projects } : { view: "inbox", item, source, projects };
   }
+  if (path === CANVAS_VIEW_PATH) {
+    const params = new URLSearchParams(search);
+    return { view: "canvas", canvasId: nonEmpty(params.get("canvas")), projects: projectsFrom(params) };
+  }
   return null;
 }
 
@@ -356,10 +370,17 @@ export function formatRoute(route: Route): string {
       const query = params.toString();
       return query === "" ? INBOX_VIEW_PATH : `${INBOX_VIEW_PATH}?${query}`;
     }
+    case "canvas": {
+      const params = new URLSearchParams();
+      if (route.canvasId !== null) params.set("canvas", route.canvasId);
+      appendProjects(params, route.projects);
+      const query = params.toString();
+      return query === "" ? CANVAS_VIEW_PATH : `${CANVAS_VIEW_PATH}?${query}`;
+    }
   }
 }
 
-/** Each `project` in order. Graph, feed, code, timeline and inbox append it after their own parameters, so their addresses without one are unchanged. */
+/** Each `project` in order. Graph, feed, code, timeline, inbox and canvas append it after their own parameters, so their addresses without one are unchanged. */
 function appendProjects(params: URLSearchParams, projects: readonly string[]): void {
   for (const project of projects) {
     params.append("project", project);

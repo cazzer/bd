@@ -29,7 +29,10 @@
     "relay:e2e": "node bin/relay-e2e.mjs",
     "typecheck": "pnpm -r run typecheck",
     "test": "vitest run && node --test bin/*.test.mjs",
-    "check": "pnpm typecheck && pnpm test"
+    "check": "pnpm typecheck && pnpm test",
+    "recorder:test": "apps/recorder/scripts/test.sh",
+    "recorder:bundle": "apps/recorder/scripts/bundle.sh",
+    "recorder:open": "open \"apps/recorder/build/Breakdown Recorder.app\""
   },
   "devDependencies": {
     "@types/node": "22.20.1",

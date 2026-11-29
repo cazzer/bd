@@ -1,5 +1,5 @@
-// The five read tools: brain_search, brain_get, brain_neighbors,
-// brain_map, brain_history. Thin handlers — argument parsing is already
+// The read tools: brain_search, brain_get, brain_neighbors, brain_map,
+// brain_history, brain_list, brain_ready, brain_transcript. Thin handlers — argument parsing is already
 // done by the time these run (server.ts validates against `schema`
 // first); each handler calls one `@breakdown/core` function and shapes
 // its result, applying the shared response-size bound (../budget.ts) to
@@ -17,6 +17,11 @@ import {
   getNodeHistory,
   getNodes,
   getStoreSummary,
+  getTranscript,
+  DEFAULT_TRANSCRIPT_LIMIT,
+  MAX_TRANSCRIPT_LIMIT,
+  type Transcript,
+  type TranscriptUtterance,
   getWorkItemReadiness,
   listNodes,
   MAX_ALLOWED_DEPTH,
@@ -458,6 +463,78 @@ export const readyTool: ToolDef<typeof readySchema> = {
   },
 };
 
+// --- brain_transcript ------------------------------------------------------
+
+const transcriptSchema = z.object({
+  meetingId: z.string().uuid().optional(),
+  cursor: z.string().min(1).max(500).optional(),
+  limit: z.number().int().positive().max(MAX_TRANSCRIPT_LIMIT).optional(),
+});
+
+/**
+ * brain_transcript (brain-mcp spec, "Transcript tool"). The response budget
+ * is applied so it never loses an utterance a poller needs:
+ *   - tail (no cursor): bounded newest-first, so the budget drops the
+ *     OLDEST utterances, which a tail read does not promise; the cursor is
+ *     core's (the meeting's newest change), unaffected by what was dropped.
+ *   - changed-since (cursor): core's cursor sits after the last row it
+ *     returned, so dropping any row would skip it forever. Instead the read
+ *     is repeated with half the limit until it fits, and `hasMore` tells
+ *     the caller to keep polling.
+ */
+export const transcriptTool: ToolDef<typeof transcriptSchema> = {
+  name: "brain_transcript",
+  description:
+    "Read a live or past meeting transcript written by the breakdown recorder: the meeting (id, title, mode call|solo, status recording|ended, occurred_at, ended_at) and its " +
+    "utterances in spoken order (speaker — 'me' is the person running the recorder; on the call side each voice is 'speaker-1', 'speaker-2', … numbered in the order first heard and stable " +
+    "for the meeting, or 'others' when no voice label was available (older meetings, or before the speaker model loaded) — plus stream, text, occurred_at, ended_at, and final: " +
+    "false means the segment is still being spoken and its text may change). With no meetingId it reads the meeting that started most recently. Without a cursor it returns " +
+    "the newest utterances (up to limit, default " + DEFAULT_TRANSCRIPT_LIMIT + "). To follow a live meeting, pass back the returned cursor on each call: you then receive only " +
+    "utterances created or changed since your last call (a partial that became final comes back with its final text). Find older meetings with brain_list nodeTypes [\"meeting\"].",
+  schema: transcriptSchema,
+  isWrite: false,
+  async handler(ctx: ToolContext, args) {
+    const query = {
+      ...(args.meetingId === undefined ? {} : { meetingId: args.meetingId }),
+      ...(args.cursor === undefined ? {} : { cursor: args.cursor }),
+    };
+    let limit = args.limit ?? DEFAULT_TRANSCRIPT_LIMIT;
+    let result: Transcript = await getTranscript(ctx.db, { ...query, limit });
+
+    const envelope = (kept: TranscriptUtterance[], meta: { truncated: boolean; droppedIds: string[]; shrunkIds: string[] }, hasMore: boolean) => {
+      const notes: string[] = [];
+      if (meta.droppedIds.length > 0) notes.push(`${meta.droppedIds.length} older utterance(s) were dropped to fit the response-size budget; pass a smaller limit to see fewer at a time.`);
+      if (meta.shrunkIds.length > 0) notes.push(`${meta.shrunkIds.length} utterance(s) had oversized text truncated in place; brain_get has the full text.`);
+      if (hasMore && args.cursor !== undefined) notes.push("More changed utterances remain; call again with the returned cursor.");
+      return {
+        meeting: result.meeting,
+        utterances: kept,
+        cursor: result.cursor,
+        hasMore,
+        truncated: meta.truncated,
+        ...(notes.length > 0 ? { truncationNote: notes.join(" ") } : {}),
+      };
+    };
+
+    if (args.cursor === undefined) {
+      return boundResponse(
+        [...result.utterances].reverse(),
+        (u) => u.id,
+        (kept, meta) => envelope([...kept].reverse(), meta, result.hasMore || meta.droppedIds.length > 0),
+        ctx.responseCharBudget,
+      );
+    }
+
+    for (;;) {
+      const fits = boundResponse(result.utterances, (u) => u.id, (_kept, meta) => meta.droppedIds.length === 0, ctx.responseCharBudget);
+      if (fits || limit === 1) break;
+      limit = Math.max(1, Math.floor(limit / 2));
+      result = await getTranscript(ctx.db, { ...query, limit });
+    }
+    return boundResponse(result.utterances, (u) => u.id, (kept, meta) => envelope(kept, meta, result.hasMore), ctx.responseCharBudget);
+  },
+};
+
 // --- brain_vocabulary --------------------------------------------------------
 
 /**
@@ -491,4 +568,4 @@ export const vocabularyTool: ToolDef<typeof vocabularySchema> = {
   },
 };
 
-export const readTools: ToolDef[] = [searchTool, getTool, neighborsTool, mapTool, historyTool, listTool, readyTool, vocabularyTool];
+export const readTools: ToolDef[] = [searchTool, getTool, neighborsTool, mapTool, historyTool, listTool, readyTool, transcriptTool, vocabularyTool];

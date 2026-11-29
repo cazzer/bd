@@ -1,7 +1,7 @@
 // Shared shapes for the tool layer. Kept separate from server.ts so
 // tools/*.ts never needs to import the SDK's low-level Server type.
 
-import type { VocabularySliceOptions } from "@breakdown/core";
+import type { CanvasStoreOptions, VocabularySliceOptions } from "@breakdown/core";
 import type { Database } from "@breakdown/db";
 import type { z } from "zod";
 
@@ -30,6 +30,8 @@ export interface ToolContext {
   hangarSessionId: string | null;
   /** Whether `bd` is on this host's PATH (server.ts `bdAvailable`): brain_register_project checks a path here only when it is. */
   bdAvailable: boolean;
+  /** Tests only: narrows the canvas tools to their own boards, meetings and runs (server.ts CreateServerOptions). */
+  canvasScope?: CanvasStoreOptions;
 }
 
 /**
