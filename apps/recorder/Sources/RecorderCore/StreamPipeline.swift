@@ -17,6 +17,12 @@
 // labeller (system audio) and the echo filter (both streams) without the
 // pipeline knowing about either. With no hooks it behaves as before:
 // every line takes its stream's default speaker.
+//
+// Uncertain words (transcript-word-confidence): on a final the engine's
+// word scores are reduced to the uncertain words in the delivered text
+// (`UncertainWords.select`), and the `clip` hook writes a short clip for
+// each. Partials, and a final that fell back to its partial's text, carry
+// none.
 
 import Foundation
 
@@ -30,13 +36,18 @@ public struct PipelineHooks: Sendable {
     public var finalQueued: (@Sendable (String, Date) async -> Void)?
     /// A final was delivered or dropped.
     public var finalSettled: (@Sendable (String) async -> Void)?
+    /// Writes the clip for an uncertain word of a final (key, word, the
+    /// chunk's samples) and returns its absolute path. Nil hook: no clips.
+    public var clip: (@Sendable (String, UncertainWord, [Float]) async -> String?)?
 
     public init(
         speaker: (@Sendable (Range<Int>, Bool) async -> String)? = nil,
         admit: (@Sendable (PendingUtterance) async -> Bool)? = nil,
         finalQueued: (@Sendable (String, Date) async -> Void)? = nil,
-        finalSettled: (@Sendable (String) async -> Void)? = nil
+        finalSettled: (@Sendable (String) async -> Void)? = nil,
+        clip: (@Sendable (String, UncertainWord, [Float]) async -> String?)? = nil
     ) {
+        self.clip = clip
         self.speaker = speaker
         self.admit = admit
         self.finalQueued = finalQueued
@@ -52,6 +63,7 @@ public actor StreamPipeline {
     private let sink: @Sendable (PendingUtterance) async -> Void
     private let onError: @Sendable (String) -> Void
     private let hooks: PipelineHooks
+    private let uncertainty: UncertaintyConfig
 
     private var queue: [ChunkEvent] = []
     private var running = false
@@ -66,9 +78,11 @@ public actor StreamPipeline {
         engine: @escaping @Sendable () async -> any Transcriber,
         sink: @escaping @Sendable (PendingUtterance) async -> Void,
         onError: @escaping @Sendable (String) -> Void = { _ in },
-        hooks: PipelineHooks = PipelineHooks()
+        hooks: PipelineHooks = PipelineHooks(),
+        uncertainty: UncertaintyConfig = UncertaintyConfig()
     ) {
         self.hooks = hooks
+        self.uncertainty = uncertainty
         self.stream = stream
         self.streamStart = streamStart
         self.sampleRate = sampleRate
@@ -140,8 +154,11 @@ public actor StreamPipeline {
         let snap = event.snapshot
         let transcriber = await engine()
         var text: String?
+        var words: [TranscribedWord] = []
         do {
-            text = TextCleanup.clean(try await transcriber.transcribe(snap.samples, final: event.isFinal))
+            let result = try await transcriber.transcribeWords(snap.samples, final: event.isFinal)
+            text = TextCleanup.clean(result.text)
+            if text != nil { words = result.words }
         } catch {
             onError("\(transcriber.engineName) failed on \(snap.key): \(error.localizedDescription)")
         }
@@ -160,6 +177,13 @@ public actor StreamPipeline {
         }
         let range = snap.startSample..<snap.endSample
         let speaker = await hooks.speaker?(range, event.isFinal) ?? stream.speaker
+        var uncertain: [UncertainWord] = []
+        if event.isFinal, !words.isEmpty {
+            uncertain = UncertainWords.select(words, in: text!, config: uncertainty)
+            if uncertainty.clips, let clip = hooks.clip {
+                for i in uncertain.indices { uncertain[i].clip = await clip(snap.key, uncertain[i], snap.samples) }
+            }
+        }
         let utterance = PendingUtterance(
             key: snap.key,
             stream: stream,
@@ -167,7 +191,8 @@ public actor StreamPipeline {
             occurredAt: time(ofSample: snap.startSample),
             endedAt: time(ofSample: snap.endSample),
             final: event.isFinal,
-            speaker: speaker
+            speaker: speaker,
+            uncertain: uncertain
         )
         let admitted = await hooks.admit?(utterance) ?? true
         if admitted { await sink(utterance) }

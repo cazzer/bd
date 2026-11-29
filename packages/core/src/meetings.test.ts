@@ -129,6 +129,45 @@ describe("writeRecorderBatch", () => {
     expect(t.utterances.map((u) => u.speaker)).toEqual(["speaker-2"]);
   });
 
+  it("stores uncertain words on a final, reads them back, keeps the text plain, and a final without them clears them", async () => {
+    const id = randomUUID();
+    const clip = "/tmp/clips/x/system-0-2.wav";
+    const words = [
+      { index: 2, word: "Zephyr", offset: 0.8, duration: 0.4, score: 0.31, clip },
+      { index: 4, word: "Friday", offset: 1.6, duration: 0.3, score: 0.45 },
+    ];
+    const fin = await writeRecorderBatch(db, batch(id, [{ ...utt("system-0", "We met Zephyr on Friday.", true, 1, "speaker-1"), uncertain: words }]), opts);
+    const node = await nodeByExt(utteranceExternalId(id, "system-0"));
+    expect(node).toMatchObject({ content: "We met Zephyr on Friday.", metadata: { uncertain: words } });
+    const t = await getTranscript(db, { meetingId: fin.meetingId });
+    expect(t.utterances[0]).toMatchObject({ text: "We met Zephyr on Friday.", uncertain: words });
+
+    await writeRecorderBatch(db, batch(id, [utt("system-0", "We met Zephyr on Friday.", true, 1, "speaker-1")]), opts);
+    const cleared = await getTranscript(db, { meetingId: fin.meetingId });
+    expect(cleared.utterances[0]).not.toHaveProperty("uncertain");
+    expect((await nodeByExt(utteranceExternalId(id, "system-0")))!.metadata).not.toHaveProperty("uncertain");
+  });
+
+  it("refuses a bad uncertain entry naming the utterance and field, with nothing stored", async () => {
+    const id = randomUUID();
+    const ok = { index: 0, word: "a", offset: 0, duration: 0.1, score: 0.2 };
+    const cases: [unknown, RegExp][] = [
+      [[{ ...ok, score: 1.5 }], /utterances\[0\]\.uncertain\[0\]\.score/],
+      [[{ ...ok, offset: -1 }], /uncertain\[0\]\.offset/],
+      [[ok, { ...ok, index: 1.5 }], /uncertain\[1\]\.index/],
+      [[{ ...ok, word: "" }], /uncertain\[0\]\.word/],
+      [[{ ...ok, clip: "relative/x.wav" }], /uncertain\[0\]\.clip/],
+      [Array.from({ length: 9 }, () => ok), /utterances\[0\]\.uncertain .*at most 8/],
+      ["nope", /utterances\[0\]\.uncertain .*array/],
+    ];
+    for (const [uncertain, pattern] of cases) {
+      const bad = { ...utt("mic-0", "a b", true, 1), uncertain } as RecorderBatch["utterances"][number];
+      await expect(writeRecorderBatch(db, batch(id, [bad]), opts)).rejects.toThrow(InvalidRecorderBatchError);
+      expect(() => normalizeRecorderBatch(batch(id, [bad]))).toThrow(pattern);
+    }
+    expect(await nodeByExt(meetingExternalId(id))).toBeUndefined();
+  });
+
   it("an invalid utterance rejects the whole batch with nothing stored", async () => {
     const id = randomUUID();
     await expect(

@@ -49,6 +49,7 @@ import {
 } from "@breakdown/core";
 import { z } from "zod";
 import { boundResponse } from "../budget.js";
+import { renderUncertain } from "../transcript-marks.js";
 import type { ToolContext, ToolDef } from "../types.js";
 
 /** Same batch ceiling as brain_write/brain_link — see tools/write.ts for the rationale. */
@@ -482,13 +483,20 @@ const transcriptSchema = z.object({
  *     is repeated with half the limit until it fits, and `hasMore` tells
  *     the caller to keep polling.
  */
+/** The text with `(?)` after each uncertain word; the entries ride along unchanged. */
+function markUncertain(u: TranscriptUtterance): TranscriptUtterance {
+  return u.uncertain === undefined || u.uncertain.length === 0 ? u : { ...u, text: renderUncertain(u.text, u.uncertain) };
+}
+
 export const transcriptTool: ToolDef<typeof transcriptSchema> = {
   name: "brain_transcript",
   description:
     "Read a live or past meeting transcript written by the breakdown recorder: the meeting (id, title, mode call|solo, status recording|ended, occurred_at, ended_at) and its " +
     "utterances in spoken order (speaker — 'me' is the person running the recorder; on the call side each voice is 'speaker-1', 'speaker-2', … numbered in the order first heard and stable " +
     "for the meeting, or 'others' when no voice label was available (older meetings, or before the speaker model loaded) — plus stream, text, occurred_at, ended_at, and final: " +
-    "false means the segment is still being spoken and its text may change). With no meetingId it reads the meeting that started most recently. Without a cursor it returns " +
+    "false means the segment is still being spoken and its text may change). A word the speech engine was unsure of is shown as word(?) in text and listed in " +
+    "`uncertain` [{index, word, offset, duration, score 0-1, clip?}]: clip is a local audio file of about 2 s around the word, deleted after 7 days, so a missing file " +
+    "means it expired. With no meetingId it reads the meeting that started most recently. Without a cursor it returns " +
     "the newest utterances (up to limit, default " + DEFAULT_TRANSCRIPT_LIMIT + "). To follow a live meeting, pass back the returned cursor on each call: you then receive only " +
     "utterances created or changed since your last call (a partial that became final comes back with its final text). Find older meetings with brain_list nodeTypes [\"meeting\"].",
   schema: transcriptSchema,
@@ -508,7 +516,7 @@ export const transcriptTool: ToolDef<typeof transcriptSchema> = {
       if (hasMore && args.cursor !== undefined) notes.push("More changed utterances remain; call again with the returned cursor.");
       return {
         meeting: result.meeting,
-        utterances: kept,
+        utterances: kept.map(markUncertain),
         cursor: result.cursor,
         hasMore,
         truncated: meta.truncated,

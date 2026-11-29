@@ -22,7 +22,8 @@ final class RecorderController: NSObject, NSApplicationDelegate {
     private var engines: EngineProvider!
     private var diarizers: DiarizerProvider!
     private var settings = RecorderSettings()
-    private var vocabulary: [String] = Vocabulary.defaults
+    private var vocabulary: MeetingVocabulary?
+    private var sweeper: Timer?
 
     private var deliverer: Deliverer?
     private var wiring: MeetingWiring?
@@ -38,12 +39,15 @@ final class RecorderController: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        try? Vocabulary.ensureFile(at: Paths.vocabulary)
-        vocabulary = Vocabulary.load(from: Paths.vocabulary)
-        engines = EngineProvider(modelBase: Paths.models, vocabulary: vocabulary) { [weak self] name in
+        settings = RecorderSettings.load(from: Paths.settings)
+        let fallback = VocabularyConfig.resolved(settings, legacyFile: Paths.legacyVocabulary)
+        engines = EngineProvider(modelBase: Paths.models, vocabulary: Vocabulary.merge(pinned: fallback.pinned, terms: fallback.fallback)) { [weak self] name in
             Task { @MainActor in self?.engineLine.title = "Engine: \(name)" }
         }
-        settings = RecorderSettings.load(from: Paths.settings)
+        sweepClips()
+        sweeper = Timer.scheduledTimer(withTimeInterval: 3600, repeats: true) { _ in
+            Task { @MainActor in RecorderController.sweepClipsNow() }
+        }
         let choice = DiarizerChoice(rawValue: settings.diarizer ?? "") ?? .sortformer
         diarizers = DiarizerProvider(choice: choice, modelBase: Paths.models) { [weak self] line in
             Task { @MainActor in self?.speakersLine.title = line }
@@ -98,7 +102,7 @@ final class RecorderController: NSObject, NSApplicationDelegate {
         startSolo = menu.addItem(withTitle: "Start solo brainstorm", action: #selector(startSoloRecording), keyEquivalent: "")
         stopItem = menu.addItem(withTitle: "Stop", action: #selector(stopRecording), keyEquivalent: "")
         menu.addItem(.separator())
-        menu.addItem(withTitle: "Edit vocabulary…", action: #selector(editVocabulary), keyEquivalent: "")
+        menu.addItem(withTitle: "Edit settings…", action: #selector(editSettings), keyEquivalent: "")
         menu.addItem(withTitle: "Quit Breakdown Recorder", action: #selector(quit), keyEquivalent: "q")
         for item in menu.items where item.action != nil { item.target = self }
         menu.autoenablesItems = false
@@ -131,10 +135,21 @@ final class RecorderController: NSObject, NSApplicationDelegate {
     @objc private func startSoloRecording() { Task { await start(.solo) } }
     @objc private func stopRecording() { Task { await stop() } }
 
-    @objc private func editVocabulary() {
-        try? Vocabulary.ensureFile(at: Paths.vocabulary)
-        NSWorkspace.shared.open(Paths.vocabulary)
-        stateLine.title = meeting == nil ? "Vocabulary changes apply on next launch" : stateLine.title
+    @objc private func editSettings() {
+        if !FileManager.default.fileExists(atPath: Paths.settings.path) {
+            try? FileManager.default.createDirectory(at: Paths.support, withIntermediateDirectories: true)
+            try? Data("{}\n".utf8).write(to: Paths.settings)
+        }
+        NSWorkspace.shared.open(Paths.settings)
+        stateLine.title = meeting == nil ? "Settings apply on next launch" : stateLine.title
+    }
+
+    /// Deletes uncertain-word clips older than 7 days: at launch and hourly.
+    private func sweepClips() { Self.sweepClipsNow() }
+
+    private static func sweepClipsNow() {
+        let deleted = ClipStore(root: Paths.clips).sweep()
+        if deleted > 0 { NSLog("[recorder] deleted %d expired clip(s)", deleted) }
     }
 
     @objc private func quit() {
@@ -156,11 +171,23 @@ final class RecorderController: NSObject, NSApplicationDelegate {
             Task { @MainActor in self?.show(status) }
         }
         let engines = self.engines!
+        settings = RecorderSettings.load(from: Paths.settings)
+        let vocabulary = MeetingVocabulary(
+            meetingId: state.id,
+            config: VocabularyConfig.resolved(settings, legacyFile: Paths.legacyVocabulary),
+            client: VocabularyClient(endpoint: VocabularyClient.endpoint(forIngest: ingest.url)),
+            apply: { terms in await engines.setVocabulary(terms) },
+            onNote: { NSLog("[recorder] %@", $0) }
+        )
+        await vocabulary.start()
+        let clips = UncertaintyConfig.resolved(settings).clips ? ClipStore(root: Paths.clips) : nil
         let wiring = MeetingWiring(
             streams: mode.streams,
             mode: mode,
             settings: settings,
             startedAt: startedAt,
+            meetingId: state.id,
+            clips: clips,
             clock: .firstSamples,
             engine: { await engines.current() },
             diarizers: diarizers,
@@ -180,6 +207,7 @@ final class RecorderController: NSObject, NSApplicationDelegate {
             }
         } catch {
             for s in sources { s.stop() }
+            await vocabulary.stop()
             await wiring.finish()
             stateLine.title = "Could not start: \(error.localizedDescription)"
             return
@@ -187,6 +215,7 @@ final class RecorderController: NSObject, NSApplicationDelegate {
         meeting = state
         self.deliverer = deliverer
         self.wiring = wiring
+        self.vocabulary = vocabulary
         self.sources = sources
         OpenMeetingRecord(id: state.id, title: state.title, mode: mode.rawValue, startedAt: startedAt, lastActivityAt: startedAt).save()
         await deliverer.start()
@@ -207,6 +236,8 @@ final class RecorderController: NSObject, NSApplicationDelegate {
         setIcon(recording: false)
         ticker?.invalidate()
         stateLine.title = "Finishing transcription…"
+        await vocabulary?.stop()
+        vocabulary = nil
         await wiring?.finish()
         if let dropped = await wiring?.echo?.dropped.count, dropped > 0 {
             NSLog("[recorder] echo suppression dropped %d mic line(s)", dropped)

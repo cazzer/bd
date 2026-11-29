@@ -21,9 +21,12 @@ public struct PendingUtterance: Sendable, Equatable {
     public var final: Bool
     /// The contract's `speaker`: `me` on the mic; `speaker-<n>` or `others` on system audio.
     public var speaker: String
+    /// Words the engine scored low, finals only (transcript-word-confidence).
+    public var uncertain: [UncertainWord]
 
-    public init(key: String, stream: AudioStream, text: String, occurredAt: Date, endedAt: Date, final: Bool, speaker: String? = nil) {
+    public init(key: String, stream: AudioStream, text: String, occurredAt: Date, endedAt: Date, final: Bool, speaker: String? = nil, uncertain: [UncertainWord] = []) {
         self.key = key
+        self.uncertain = uncertain
         self.stream = stream
         self.speaker = speaker ?? stream.speaker
         self.text = text

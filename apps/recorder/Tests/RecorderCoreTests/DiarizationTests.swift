@@ -165,22 +165,22 @@ actor Gate {
 
     @Test func aMicLineRepeatingASystemLineIsDropped() async {
         let echo = EchoFilter()
-        await echo.systemLine(line("system-0", .system, "So there's nothing to really be concerned about. If they were like, we need our ad to play every loop,", 10, 16))
-        let admitted = await echo.admit(line("mic-0", .mic, "So there's nothing to really be concerned about. If they were like we need our ad to play every loop", 10.2, 16.2))
+        await echo.systemLine(line("system-0", .system, "So there's nothing to worry about here. If the team said, we need the banner on every page,", 10, 16))
+        let admitted = await echo.admit(line("mic-0", .mic, "So there's nothing to worry about here. If the team said we need the banner on every page", 10.2, 16.2))
         #expect(!admitted)
         #expect(await echo.dropped.map(\.key) == ["mic-0"])
     }
 
     @Test func aFragmentOfASystemLineIsDropped() async {
         let echo = EchoFilter()
-        await echo.systemLine(line("system-0", .system, "And they deliver, you know, an updated app. Yeah, correct. Okay, just making sure.", 10, 18))
+        await echo.systemLine(line("system-0", .system, "And they ship, you know, a new build. Yeah, right. Okay, just making sure.", 10, 18))
         #expect(!(await echo.admit(line("mic-3", .mic, "Okay, just making sure.", 15, 17))))
     }
 
     @Test func aMicLineThatIsNotAnEchoIsAdmitted() async {
         let echo = EchoFilter()
-        await echo.systemLine(line("system-0", .system, "We sold that piece and then we go back to the data.", 10, 14))
-        #expect(await echo.admit(line("mic-0", .mic, "When you say guaranteed delivery, do you mean per projection?", 20, 24)))
+        await echo.systemLine(line("system-0", .system, "We finished that part and then we look at the numbers.", 10, 14))
+        #expect(await echo.admit(line("mic-0", .mic, "When you say on time, do you mean per milestone?", 20, 24)))
     }
 
     @Test func anOldSystemLineDoesNotMatch() async {
@@ -218,7 +218,7 @@ actor Gate {
     }
 
     @Test func wordsAndInOrderMatching() {
-        #expect(EchoFilter.words("Okay, just making-sure. MK's!") == ["okay", "just", "making", "sure", "mk's"])
+        #expect(EchoFilter.words("Okay, just making-sure. Zephyr's!") == ["okay", "just", "making", "sure", "zephyr's"])
         #expect(EchoFilter.inOrderMatches(["a", "b", "c", "d"], ["a", "x", "c", "d"]) == 3)
         #expect(EchoFilter.inOrderMatches(["d", "c"], ["c", "d"]) == 1)
     }

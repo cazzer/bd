@@ -34,7 +34,7 @@ public enum IngestPayload {
         ]
         if let ended = meeting.endedAt { meetingObject["ended_at"] = timestamp(ended) }
         let utteranceObjects: [[String: Any]] = utterances.map { u in
-            [
+            var object: [String: Any] = [
                 "key": u.key,
                 "speaker": u.speaker,
                 "stream": u.stream.rawValue,
@@ -43,9 +43,20 @@ public enum IngestPayload {
                 "ended_at": timestamp(u.endedAt),
                 "final": u.final,
             ]
+            if u.final, !u.uncertain.isEmpty {
+                object["uncertain"] = u.uncertain.map { w -> [String: Any] in
+                    var entry: [String: Any] = ["index": w.index, "word": w.word, "offset": rounded(w.offset), "duration": rounded(w.duration), "score": rounded(w.score)]
+                    if let clip = w.clip { entry["clip"] = clip }
+                    return entry
+                }
+            }
+            return object
         }
         return try JSONSerialization.data(withJSONObject: ["meeting": meetingObject, "utterances": utteranceObjects], options: [.sortedKeys])
     }
+
+    /// Three decimals: milliseconds, and scores to 0.001.
+    static func rounded(_ v: Double) -> Double { (v * 1000).rounded() / 1000 }
 
     public static func timestamp(_ date: Date) -> String {
         date.formatted(Date.ISO8601FormatStyle(includingFractionalSeconds: true, timeZone: TimeZone(identifier: "UTC")!))

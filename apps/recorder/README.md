@@ -25,13 +25,21 @@ To point the app at another server, pass `--ingest-url <url>` or set `BREAKDOWN_
 - The icon turns red only while audio is being captured.
 - Headphones give the cleanest mic. On laptop speakers, echo suppression keeps the call's voices from being transcribed a second time as `me` (see Speakers).
 
-Audio is never written to disk and never leaves the Mac. Only text reaches the brain.
+Audio never leaves the Mac, and only text reaches the brain. The one audio the app keeps is a ~2 s clip around each word Whisper was unsure of (see Uncertain words), deleted after 7 days.
 
 ## Transcription
 
 Whisper large-v3-turbo runs through WhisperKit. On first launch the app downloads the model (~1.5 GB) from Hugging Face into `~/Library/Application Support/Breakdown Recorder/models`. Until the download finishes, Apple's on-device speech engine fills in, and the menu shows which engine is live.
 
-Names and jargon come from a vocabulary list that Whisper gets as its prompt. Open it with **Edit vocabulary…**: it's a JSON array of strings, and changes apply on the next launch.
+Names and jargon come from the brain. At the start of a recording the app asks `POST /vocabulary/slice` on the brain server (same host and port as ingest) for the meeting's terms, then again every 2 minutes, and gives them to Whisper as its prompt from the next line on. Corrections made with `brain_correct_transcript` come first. `brain_vocabulary` shows a session exactly what the recorder gets.
+
+If the server doesn't answer within 1 s, the app keeps the last terms it got, or uses `vocabulary.fallback` from Settings, which is empty by default. The app ships no terms of its own. An old `vocabulary.json` beside `settings.json` is still used as the fallback when the setting is absent.
+
+## Uncertain words
+
+On each finished line, Whisper scores every word. Words under `uncertainty.threshold` (default 0.8, at most 8 per line) are sent with the line, and `brain_transcript` shows them as `word(?)`. The stored text stays plain, so search and corrections see the words as spoken.
+
+Each uncertain word also gets a clip: about 2 s of the audio around it, as a 16 kHz WAV in `~/Library/Application Support/Breakdown Recorder/clips/<meeting>/`. The clip's path rides along with the word, so you can listen and then correct it with `brain_correct_transcript`. Clips are deleted after 7 days (checked at launch and hourly), never sent anywhere, and turned off with `"uncertainty": { "clips": false }`.
 
 ## Speakers
 
@@ -62,9 +70,15 @@ The default and the measured comparison are in `openspec/changes/add-speaker-dia
   "segmentation": {
     "call": { "pause": 1.2, "sentencePause": 0.6, "maxLine": 30, "partialInterval": 1.5 },
     "solo": { "pause": 2.0, "sentencePause": 1.0, "maxLine": 30, "partialInterval": 1.5 }
-  }
+  },
+  "vocabulary": { "fallback": [], "pinned": [], "maxTerms": 24, "maxChars": 400, "refreshSeconds": 120 },
+  "uncertainty": { "threshold": 0.8, "clips": true }
 }
 ```
+
+**Vocabulary**: `fallback` is used until the brain answers; `pinned` names always go first in the prompt, for example `"pinned": ["Acme", "Zephyr Labs"]`. `maxTerms` (1-60) and `maxChars` (50-1000) are sent with each request, and `refreshSeconds` (30-3600) sets how often it is asked again.
+
+**Segmentation**:
 
 The values shown are the defaults. A line stays open while one person talks (re-sent as a partial every `partialInterval` seconds) and closes on the first of:
 1. a change of voice on the call side;
@@ -74,7 +88,7 @@ The values shown are the defaults. A line stays open while one person talks (re-
 
 A value that's missing, the wrong type, or out of range (pause 0.3-10, sentence pause 0.2-pause, max line 5-30, partial interval 0.5-10) uses its default.
 
-`--diarizer <name|off>` and `--no-voice-processing` override them for one run, and replay takes `--settings <file>` to try another file.
+**Edit settings…** in the menu opens the file (created as `{}` if missing). Changes apply to the next recording; the clip sweep and engine start-up read it at launch. `--diarizer <name|off>` and `--no-voice-processing` override it for one run, and replay takes `--settings <file>` to try another file.
 
 ## Permissions
 
@@ -85,7 +99,7 @@ macOS ties those grants to the app's signature. `make-signing-identity.sh` adds 
 ## Testing with a recording (no speakers, no mic)
 
 ```bash
-say -o /tmp/talk.aiff "For the Bramble rollout we start with Fernhill. [[slnc 1500]] Then MK's."
+say -o /tmp/talk.aiff "For the Acme rollout we start with Zephyr Labs. [[slnc 1500]] Then Quorvex."
 apps/recorder/.build/debug/BreakdownRecorder --replay /tmp/talk.aiff --stream system --speed 1x --engine whisper
 ```
 
@@ -96,8 +110,10 @@ apps/recorder/.build/debug/BreakdownRecorder --replay /tmp/talk.aiff --stream sy
 - `--speed 1x` paces the file in real time and prints latency (from the end of each sentence to when it lands in the brain).
 - `--speed max` (the default) loads the file as fast as it can.
 - `--engine apple` forces the fallback engine, and `--title` names the meeting.
+- Vocabulary comes from the `--ingest-url` server's `/vocabulary/slice`, as live; `--no-vocabulary` skips it. Uncertain words print under each line as `word(score)`.
+- Clips go to a temporary folder deleted when the run ends, so replaying a private recording leaves no audio behind. `--keep-clips` writes them to the app's clips folder instead.
 
-Call recordings downloaded from Fathom work as fixtures. `scripts/make-fixtures.sh <dir>` writes synthetic ones with `say` and `ffmpeg` (nothing is played): three voices on a call, and a mic track with that call bleeding in.
+Call recordings downloaded from Fathom work as fixtures. `scripts/make-fixtures.sh <dir>` writes synthetic ones with `say` and `ffmpeg` (nothing is played): three voices on a call, a mic track with that call bleeding in, and `uncertain.m4a` with made-up names for word confidence.
 
 ```bash
 apps/recorder/scripts/make-fixtures.sh /tmp/fx
