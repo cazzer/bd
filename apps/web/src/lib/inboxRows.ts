@@ -139,3 +139,29 @@ export function groupByWork<T extends { kind: string; key: string; item?: InboxR
   }
   return { rows: out, slots };
 }
+
+/**
+ * The row's deadline chip (inbox-deadline-escalation): the item's `due` said
+ * relative to today, so a dated ask shows its date in the list instead of
+ * only in its Context. `urgent` when it is today, tomorrow, or past; `hard`
+ * passes through so the chip can say whose deadline it is. Null with no due.
+ * Both dates are YYYY-MM-DD in the person's zone.
+ */
+export function dueChip(due: string | null | undefined, dueKind: string | null | undefined, today: string): { text: string; urgent: boolean; hard: boolean } | null {
+  if (!due || !/^\d{4}-\d{2}-\d{2}$/.test(due)) return null;
+  const days = Math.round((Date.parse(`${due}T00:00:00Z`) - Date.parse(`${today}T00:00:00Z`)) / 86_400_000);
+  const date = new Date(`${due}T00:00:00Z`);
+  const md = `${date.getUTCMonth() + 1}/${date.getUTCDate()}`;
+  const weekday = date.toLocaleDateString("en-US", { weekday: "short", timeZone: "UTC" });
+  const text = days < 0 ? `overdue since ${weekday} ${md}` : days === 0 ? "due today" : days === 1 ? "due tomorrow" : `due ${weekday} ${md}`;
+  return { text, urgent: days <= 1, hard: dueKind === "hard" };
+}
+
+/** What the P badge's tooltip says when the queue raised (or held down) an item (inbox-deadline.ts). */
+export const ESCALATION_LABEL: Record<string, string> = {
+  hard_due_soon: "Raised to P0: an outside deadline is today, tomorrow, or past",
+  hard_due_near: "Raised to P1: an outside deadline is within 3 days",
+  soft_due: "Raised to P1: due today or past",
+  soft_due_near: "Raised to P2: due within 2 days",
+  batch_floor: "Held at P2: meeting-recap triage",
+};
