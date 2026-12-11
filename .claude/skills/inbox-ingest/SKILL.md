@@ -33,7 +33,8 @@ If the person named specific sources ("just Asana"), ingest only those.
    - Writing to a work item: `brain_get` it first and resend its whole metadata with your entry appended. A write replaces the node, so a partial one wipes it.
 4. **Digest before you write.** Before writing an item, open its primary artifact through the connector and read it: the PR's diff (not just its description), the doc's body, the full thread, the meeting's transcript (not just the recap). Record each thing you opened in `metadata.read` as `{ ref: <url>, depth: "full" | "skimmed" }`. An item whose `url` no `read` entry covers is stored as **undigested** and kept out of the person's Needs me, so "I haven't read the diff" never reaches them. If you can't open it (access denied, attachment), say why in one line of Context and list what you could see at depth `skimmed`. Then **triage and write.** For each artifact that needs the person, `brain_write` one item (batch them, up to 50 per call):
    - `nodeType: "inbox_item"`, `sourceSystem: "inbox"`, `externalId`: the artifact key.
-   - `title`: short and specific, what the decision is about ("Reply to Todd on Chromebox alpha devices", not "Slack message").
+   - `title`: short and specific, what the decision is about ("Reply to Todd on Chromebox alpha devices", not "Slack message"). **An item with a `due` ends its title with the deadline**, and with the event when one sets it: "Send the partner our questions, by Mon 12/7 (before the Tue 12/8 10am call)". The date never lives only in Context.
+   - **Lead with the outside ask.** When someone outside the team (a customer, retailer, partner, vendor) asks for something by a date or before a meeting ("review the pack and share questions before the call"), that ask is the item: its title, its Proposed action, and its Draft. Internal asks riding on the same thread ("take point and reply") go in What happened or Context. A dated outside ask is never an "Optional add".
    - `content`: markdown in this shape:
      ```
      **What happened:** one to three sentences, with who and when.
@@ -47,20 +48,48 @@ If the person named specific sources ("just Asana"), ingest only those.
      <only what the person needs to decide: quotes, related tickets, open questions>
      ```
      Write drafts in the person's voice (their `writing-style.md`/CLAUDE.md voice guide if loaded). Name anything you couldn't confirm.
-   - `metadata`: `source`, `url` (the artifact), `read` (what you opened, see above), `from`, `action` (`reply`, `create_task`, `comment`, `review`, `update`, `decide`, `ignore`), `priority` (0 urgent … 4 whenever; due today or blocking someone = 1), `links` (every signal, `{label, url}`), `occurred_at` (when the signal arrived). Carry `status` and `feedback` forward unchanged for existing items. The write tool also protects them, but don't rely on it.
+   - `metadata`: `source`, `url` (the artifact), `read` (what you opened, see above), `from`, `action` (`reply`, `create_task`, `comment`, `review`, `update`, `decide`, `ignore`), `due`, `due_kind`, and `priority` (see **Due dates and priority** below), `links` (every signal, `{label, url}`), `occurred_at` (when the signal arrived). Carry `status` and `feedback` forward unchanged for existing items. The write tool also protects them, but don't rely on it.
    - **A card when there's a real choice.** A batch, or a decision with two to six distinct ways to go, also gets the decision card keys: `question` (≤140 chars, decision-shaped), `options` (`[{ id, label, what?, risk? }]`, ids like `track`/`ignore`), `recommend` (one option id), and `on_accept` (the steps you'll take). The person then accepts an option by name, and the executor gets it in the feedback. A reply draft or a single proposed action stays a plain item: no card.
    - Nothing worth doing (FYI, newsletters, automated noise)? Don't write it.
 5. **Triage items sent back.** For each item with status `changes`, follow the **Triage** section of the `inbox-execute` skill: close it, act on it, or re-queue it, by the person's latest note. Don't default to re-queue. A note that already says what to do is carried out, not handed back as a new card.
+5b. **Re-rank every open item by its due date.** Priority is stored, not computed, so an item written last week at P3 stays buried as its deadline arrives unless this step moves it. For every `pending` item from step 1 (not only the ones this run touched): give it a `due` if it has none and one can be found (see below), give it a `due_kind` if it has a `due` but no kind, recompute its `priority` from `due`, and re-write it when any of them changed, resending its whole metadata with `status` and `feedback` unchanged. Count re-ranked items in the report.
 6. **Close what resolved at the source.** For an open item whose `exit` rule now holds (email archived, task completed, thread resolved, PR reviewed), write it with `status: "done"`.
 7. **Report** in two lines: counts (new, updated, revised, closed per source, plus signals kept as history and new work items) and anything that failed (a connector error, a source you skipped).
    - **Linking check, before you report:** count the items you wrote this run that have no `about` link (`brain_neighbors`, edge type `about`). Report it as "linked N of M". List any unlinked `new_action`, `reply`, or `review` item by title, since those should always have work. A Fathom agent that links none of its candidates has skipped Fathom step 4. Send it back to link them before you report.
    - **Wait for every source agent.** Don't end the run while one is still working. If one can't finish, name it and the meetings or signals it left undone, so the person can rerun just those.
 
+## Due dates and priority
+
+`metadata.due` is the **last acceptable day** to act, as `YYYY-MM-DD` in the person's time zone, not the day it would be nice. Set it only from evidence, and say where it came from in Context ("due 11/13: Asana due date"):
+- Asana: the task's due date.
+- A message or meeting: an explicit deadline ("by Friday", "before the 11/17 NetDev", "today" in a meeting means that meeting's date), or an event the action has to precede (a call, a district walk, a launch), the day before it.
+- A review requested of the person: none unless the author named one.
+- No evidence: leave `due` off. Never invent one to raise a priority.
+
+`metadata.due_kind` says whose deadline it is. Set it whenever you set `due`:
+- **`hard`**: someone outside the team asked for it by a date, or the action has to happen before a meeting or event with people outside the team (a customer call, a partner connect, a retailer walk). Missing it costs something we can't take back.
+- **`soft`**: everything else: Asana due dates, internal nudges, dates you'd like to hit.
+
+Then priority (0 urgent … 4 whenever) is the most urgent of:
+- `due` is today or past: **1**. Past due and someone is blocked on it: **0**.
+- `due` within the next 2 working days: at most **2**.
+- Blocking someone now, or a reply someone is waiting on: **1**.
+- Otherwise your judgement of importance (3 or 4 for whenever).
+
+Recompute it from `due` on every pass (step 5b): the same item moves up as its date arrives.
+
+**The queue escalates by itself between runs** (`packages/core/src/inbox-deadline.ts`), so what you store is your judgment, and the inbox shows the most urgent of it and:
+- `hard`, due today, tomorrow, or past: **P0**. Within 3 days: at most **P1**.
+- `soft` (or no kind), due today or past: at most **P1**. Within 2 days: at most **P2**.
+- A Fathom batch shows at **P2** at most unless it has a `hard` due (see Fathom step 1).
+
+A hard deadline reaches P0 only through `due_kind: "hard"`, so getting the kind right is what keeps a customer's "before the call" from sitting among the P1s.
+
 ## Fathom: batches, skeptical by default
 
 Fathom recaps over-report. They call discussion a "decision" and raise things already tracked. For each recent meeting the person attended:
 
-1. Fetch the meeting's **transcript**, not only the recap, and list it in `read` (`{ ref: <fathom call url>, depth: "full" }`). Then write one **batch** item: `externalId: "fathom:<recordingId>"`, `action: "decide"`, content = a two-line meeting summary, and a card: `question: "Track or ignore <n> action items from <meeting>?"`, options `track` / `ignore`, recommending what the verdicts say.
+1. Fetch the meeting's **transcript**, not only the recap, and list it in `read` (`{ ref: <fathom call url>, depth: "full" }`). Then write one **batch** item: `externalId: "fathom:<recordingId>"`, `action: "decide"`, content = a two-line meeting summary, and a card: `question: "Track or ignore <n> action items from <meeting>?"`, options `track` / `ignore`, recommending what the verdicts say. A batch is triage, not a waiting decision: store it at **priority 2 or 3**, never 1. The queue holds it at P2 regardless. The one exception: when a `new_action` candidate has a `hard` deadline (a promise to a customer before a date), copy that candidate's `due` and `due_kind` onto the batch and put the deadline in the batch title, so the batch escalates with it.
 2. For each recap action item or decision, write a **candidate** (`externalId: "fathom:<recordingId>#<n>"`) with a `verdict`:
    - `already_tracked`: put the existing Asana task, PR, or thread in `links`. `action: "ignore"`.
    - `not_actionable`: discussion, not a commitment. `action: "ignore"`.
@@ -68,6 +97,7 @@ Fathom recaps over-report. They call discussion a "decision" and raise things al
    - `knowledge`: worth remembering, no action. `action: "ignore"`. Optionally also `brain_write` a note.
    - `new_action`: a real commitment by the person. Requires a transcript timestamp and quote in `content`, otherwise downgrade it. `action: "create_task"` (or whatever fits) with the draft.
 3. `brain_link` each candidate to its batch: `edgeType: "child_of"`, `srcId` candidate → `dstId` batch.
+   - **Nothing to track closes itself.** When no candidate is `new_action` (so the card would recommend `ignore`), write the batch and every candidate with `status: "done"` and `close_reason: "No new actions: <n> candidates, all already tracked, not actionable, not mine, or knowledge"`, instead of `pending`. The person asked not to see these. Still match and link them as in step 4, so the knowledge stays findable. This applies only to a new batch, or a stored one still `pending` with no feedback; never reopen or rewrite a batch the person decided.
 4. **Match every candidate and the batch to their work, as in step 3b of Steps. A Fathom item is not exempt.** A meeting touches several pieces of work, so match each candidate on its own:
    - `new_action` and `already_tracked`: always link `about` the work item it advances (create one if none fits). For `already_tracked`, it's the work of the task or PR you put in `links`.
    - `knowledge`: link it when it's about a known piece of work, and append it to that work's `signals`. That's what keeps a decision from the meeting findable later.

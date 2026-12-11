@@ -684,6 +684,20 @@ export {
   type RequestHangarOutcomeResult,
   type InboxHangarOutcome,
 } from "./inbox.js";
+// Deadline escalation: the priority the queue shows as an item's due date
+// arrives. See inbox-deadline.ts.
+export {
+  INBOX_DUE_KINDS,
+  BATCH_PRIORITY_FLOOR,
+  effectiveInboxPriority,
+  isFathomBatch,
+  daysUntil,
+  localToday,
+  type InboxDueKind,
+  type InboxEscalation,
+  type InboxPriority,
+  type InboxPriorityInput,
+} from "./inbox-deadline.js";
 
 export {
   ABOUT_EDGE_TYPE,

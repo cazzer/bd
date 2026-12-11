@@ -112,6 +112,7 @@ import {
   NotAnInboxItemError,
 } from "./errors.js";
 import { normalizeOccurredAt } from "./event-time.js";
+import { effectiveInboxPriority, INBOX_DUE_KINDS, INBOX_DUE_RE, localToday, type InboxDueKind, type InboxEscalation } from "./inbox-deadline.js";
 import { fitText } from "./fit-text.js";
 import { normalizeDecisionCard, REVIEW_OPTION_ID_PATTERN, type ReviewOption } from "./reviews.js";
 import { closeIngestRun, openIngestRun } from "./ingest-runs.js";
@@ -204,8 +205,12 @@ export interface InboxItemFields {
   from: string | null;
   /** The proposed action's kind: reply, create_task, comment, review, update, decide, ignore, none, … */
   action: string;
-  /** 0 (urgent) … 4 (whenever); default 2. */
+  /** 0 (urgent) … 4 (whenever); default 2. As stored; the queue read serves the escalated one (inbox-deadline.ts). */
   priority: number;
+  /** The last acceptable day to act, YYYY-MM-DD; null when there is no deadline. */
+  due: string | null;
+  /** Whose deadline it is (inbox-deadline.ts); null when unset, read as soft. */
+  dueKind: InboxDueKind | null;
   /** Optional triage verdict for a batch candidate (already_tracked, not_actionable, not_mine, knowledge, new_action). */
   verdict: string | null;
   /** Every signal folded into this item. */
@@ -364,6 +369,19 @@ export function normalizeInboxItemMetadata(raw: Record<string, unknown> | undefi
     if (value === null) delete metadata[key];
     else metadata[key] = value;
   }
+  // The deadline (inbox-deadline.ts): `due` a calendar date, `due_kind` whose deadline it is.
+  const due = shortText(metadata["due"], "due", itemLabel, { max: 10 });
+  if (due !== null && (!INBOX_DUE_RE.test(due) || Number.isNaN(Date.parse(`${due}T00:00:00Z`)))) {
+    throw new InvalidInboxItemError("due", metadata["due"], "must be a date, YYYY-MM-DD", itemLabel);
+  }
+  if (due === null) delete metadata["due"];
+  else metadata["due"] = due;
+  const dueKind = shortText(metadata["due_kind"], "due_kind", itemLabel, { max: 8 });
+  if (dueKind !== null && !(INBOX_DUE_KINDS as readonly string[]).includes(dueKind.toLowerCase())) {
+    throw new InvalidInboxItemError("due_kind", metadata["due_kind"], `must be one of ${INBOX_DUE_KINDS.join(", ")}`, itemLabel);
+  }
+  if (dueKind === null) delete metadata["due_kind"];
+  else metadata["due_kind"] = dueKind.toLowerCase();
   const session = metadata["session"];
   if (session === undefined || session === null || session === "") delete metadata["session"];
   else if (typeof session !== "string" || !UUID_RE.test(session)) throw new InvalidInboxItemError("session", session, "must be a hangar session id (a uuid)", itemLabel);
@@ -515,6 +533,8 @@ export function readInboxItemFields(metadata: Record<string, unknown>): InboxIte
     from: (metadata["from"] as string | undefined) ?? null,
     action: metadata["action"] as string,
     priority: metadata["priority"] as number,
+    due: (metadata["due"] as string | undefined) ?? null,
+    dueKind: (metadata["due_kind"] as InboxDueKind | undefined) ?? null,
     verdict: (metadata["verdict"] as string | undefined) ?? null,
     links: metadata["links"] as InboxLink[],
     feedback: metadata["feedback"] as InboxFeedback[],
@@ -550,6 +570,10 @@ export interface InboxItem extends InboxItemFields {
   parentId: string | null;
   /** The work item this item is about (its heaviest `about` edge, folded through merges); null when unlinked. */
   about: InboxWorkContext | null;
+  /** The agent's stored priority; `priority` is what the queue shows today (inbox-deadline.ts). */
+  storedPriority: number;
+  /** Why `priority` differs from `storedPriority`; null when it doesn't. */
+  escalation: InboxEscalation | null;
 }
 
 /** The work an inbox item is a decision about (inbox-follow-through, work-context.ts). */
@@ -565,6 +589,8 @@ export interface ListInboxOptions {
   /** Only these item ids (any status in `statuses`). */
   ids?: readonly string[];
   limit?: number;
+  /** Today, YYYY-MM-DD, for deadline escalation; defaults to this process's local date. */
+  today?: string;
 }
 
 export interface InboxList {
@@ -637,6 +663,7 @@ LIMIT ${limit}::int
     throw new LookupFailedError(`listInbox query failed${formatPgInfo(asPgError(err))}`, "listInbox", { cause: err });
   }
 
+  const today = options.today ?? localToday();
   const items: InboxItem[] = [];
   for (const r of result.rows) {
     let fields: InboxItemFields;
@@ -645,8 +672,12 @@ LIMIT ${limit}::int
     } catch {
       continue;
     }
+    const shown = effectiveInboxPriority({ priority: fields.priority, due: fields.due, dueKind: fields.dueKind, externalId: r.external_id }, today);
     items.push({
       ...fields,
+      priority: shown.priority,
+      storedPriority: fields.priority,
+      escalation: shown.escalation,
       id: r.id,
       externalId: r.external_id,
       title: r.title,

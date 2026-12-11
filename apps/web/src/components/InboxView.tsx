@@ -44,7 +44,7 @@
 // what a click releases, and that it deletes the disk.
 
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
-import { filterBySource, groupByWork, hangarOriginLabel, INBOX_POLL_MS, needsMeRows, REVIEW_SOURCE, sourcesOf, type NeedsMeRow, type WorkGroupSlot } from "../lib/inboxRows.js";
+import { dueChip, ESCALATION_LABEL, filterBySource, groupByWork, hangarOriginLabel, INBOX_POLL_MS, needsMeRows, REVIEW_SOURCE, sourcesOf, type NeedsMeRow, type WorkGroupSlot } from "../lib/inboxRows.js";
 import { addressProjects, navigate } from "../lib/navigate.js";
 import { CARD_MOVED_TEXT, cardActions, chosenOption, describeChosen, isCardMovedRefusal, type CardOption } from "../lib/reviewCard.js";
 import { describeRelayPrompt, type RelayActionView } from "../lib/relayAction.js";
@@ -103,6 +103,12 @@ const FEEDBACK_LABEL: Record<Item["feedback"][number]["decision"], string> = {
   session: "Opened in a session",
   release: "Released to Needs me unread",
 };
+
+/** The person's calendar date at `now`, YYYY-MM-DD, for the due chip. */
+function localDate(now: number): string {
+  const d = new Date(now);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+}
 
 function ago(iso: string, now: number): string {
   const s = Math.max(0, Math.round((now - Date.parse(iso)) / 1000));
@@ -532,7 +538,20 @@ function RowButton({ row, active, now, candidates, onPick }: { row: Row; active:
             {hangarOriginLabel(row.item) !== null && <span className="rounded-full border border-hairline px-2 py-0.5">{hangarOriginLabel(row.item)}</span>}
           </>
         )}
-        {row.priority <= 1 && row.kind === "inbox" && <span className="rounded-full bg-red-500/15 px-2 py-0.5 text-red-300">P{row.priority}</span>}
+        {row.priority <= 1 && row.kind === "inbox" && (
+          <span className="rounded-full bg-red-500/15 px-2 py-0.5 text-red-300" title={row.item.escalation ? ESCALATION_LABEL[row.item.escalation] : undefined}>
+            P{row.priority}
+          </span>
+        )}
+        {row.kind === "inbox" && (() => {
+          const chip = dueChip(row.item.due, row.item.dueKind, localDate(now));
+          return chip === null ? null : (
+            <span className={`rounded-full px-2 py-0.5 ${chip.urgent ? "bg-red-500/15 text-red-300" : "border border-hairline"}`} title={chip.hard ? "Outside deadline" : undefined}>
+              {chip.hard ? "⏰ " : ""}
+              {chip.text}
+            </span>
+          );
+        })()}
         {row.kind === "inbox" && row.item.options.length > 0 && <span>{row.item.options.length} options</span>}
         {candidates > 0 && <span>{candidates} candidates</span>}
         <span className="ml-auto">{ago(row.at, now)}</span>

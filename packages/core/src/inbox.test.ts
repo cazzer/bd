@@ -83,6 +83,26 @@ describe("normalizeInboxItemMetadata", () => {
   });
 });
 
+describe("due and due_kind (inbox-deadline-escalation)", () => {
+  it("keeps a date and a lowercased kind, drops blanks, and refuses anything else", () => {
+    const m = normalizeInboxItemMetadata({ source: "gmail", due: "2026-12-07", due_kind: "Hard" });
+    expect([m["due"], m["due_kind"]]).toEqual(["2026-12-07", "hard"]);
+    expect(normalizeInboxItemMetadata(m)).toEqual(m);
+    expect(normalizeInboxItemMetadata({ source: "gmail", due: "", due_kind: null })).not.toHaveProperty("due");
+    expect(() => normalizeInboxItemMetadata({ source: "gmail", due: "12/7" })).toThrow(/due/);
+    expect(() => normalizeInboxItemMetadata({ source: "gmail", due: "2026-13-40" })).toThrow(/due/);
+    expect(() => normalizeInboxItemMetadata({ source: "gmail", due_kind: "urgent" })).toThrow(/due_kind/);
+  });
+
+  it("serves the escalated priority with the stored one and the reason", async () => {
+    const id = await write("gmail:thread/deadline", { source: "gmail", priority: 1, due: "2026-12-07", due_kind: "hard" });
+    const early = (await listInbox(db, { ids: [id], today: "2026-12-03" })).items[0]!;
+    expect([early.priority, early.storedPriority, early.escalation, early.due, early.dueKind]).toEqual([1, 1, null, "2026-12-07", "hard"]);
+    const late = (await listInbox(db, { ids: [id], today: "2026-12-06" })).items[0]!;
+    expect([late.priority, late.storedPriority, late.escalation]).toEqual([0, 1, "hard_due_soon"]);
+  });
+});
+
 describe("revision and close reason (inbox-follow-through)", () => {
   it("keeps them as trimmed text, drops blanks, and refuses a wrong type or length", () => {
     const m = normalizeInboxItemMetadata({ source: "slack", revision: "  dropped the alias line ", close_reason: "already sent a message, close this" });
