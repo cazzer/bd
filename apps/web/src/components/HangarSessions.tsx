@@ -1,8 +1,8 @@
 // A work item's hangar sessions in the board drawer (hangar-release, tasks.md
 // 1.4): one row per session, newest-changed first (`hangarSessions`), and
 // the section is left off while the item has none. Each row shows the
-// session's state as a chip, its flavor, agent and model, and host, hangar's failure reason
-// when it failed, and what became of it: the person's outcome and when,
+// session's state as a chip, its flavor, agent and model, host, and hangar's
+// failure reason when it failed, and what became of it: the person's outcome and when,
 // then "released" (hangar has deleted or kept the disk and holds nothing
 // for it) or "disk held".
 //

@@ -145,7 +145,7 @@ const updateSchema = z.preprocess(
     disk_path: z.string().max(MAX_HANGAR_DISK_PATH_LENGTH).nullable().optional(),
     reason: z.string().trim().min(1).max(MAX_HANGAR_FAILURE_REASON_LENGTH).optional(),
     agent: z.string().trim().min(1).max(MAX_HANGAR_AGENT_LENGTH).optional(),
-    model: z.string().trim().min(1).max(MAX_HANGAR_MODEL_LENGTH).nullable().optional(),
+    model: z.string().max(MAX_HANGAR_MODEL_LENGTH).nullable().optional(),
   }),
 );
 
