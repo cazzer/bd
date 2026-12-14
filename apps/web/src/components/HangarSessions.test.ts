@@ -40,6 +40,8 @@ function session(id: string, state: State, extra: Record<string, unknown> = {}) 
     diskHeld: state !== "queued",
     container: state === "queued" ? null : "c-12",
     host: state === "queued" ? null : "hangar-linux",
+    agent: null,
+    model: null,
     failureReason: null,
     requeueReason: null,
     requestedAt: NOW,
@@ -101,6 +103,18 @@ describe("HangarSessions", () => {
     await render([]);
     expect(trpcMock.hangarSessions.query).toHaveBeenCalledWith({ workItemId: WORK_ITEM });
     expect(container.innerHTML).toBe("");
+  });
+
+  test("shows the agent and model beside the flavor, 'default' when no model was reported, and nothing until an agent is", async () => {
+    await render([
+      session("s-codex", "running", { agent: "codex", model: "gpt-5.5" }),
+      session("s-claude", "running", { agent: "claude", model: null }),
+      session("s-old", "running"),
+    ]);
+    const row = (id: string) => container.querySelector(`[data-hangar-session="${id}"]`)!.textContent ?? "";
+    expect(row("s-codex")).toContain("headless · codex · gpt-5.5 · on hangar-linux");
+    expect(row("s-claude")).toContain("headless · claude · default · on hangar-linux");
+    expect(row("s-old")).toContain("headless · on hangar-linux");
   });
 
   test("offers Accept and Table only on ended sessions without an outcome", async () => {

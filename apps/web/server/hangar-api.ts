@@ -49,6 +49,8 @@ import {
   listSessions,
   MAX_HANGAR_DISK_PATH_LENGTH,
   MAX_HANGAR_FAILURE_REASON_LENGTH,
+  MAX_HANGAR_AGENT_LENGTH,
+  MAX_HANGAR_MODEL_LENGTH,
   MAX_HANGAR_FIELD_LENGTH,
   MAX_HANGAR_REQUEUE_REASON_LENGTH,
   MAX_HANGAR_SESSIONS_LIMIT,
@@ -142,6 +144,8 @@ const updateSchema = z.preprocess(
     host: z.string().max(MAX_HANGAR_FIELD_LENGTH).nullable().optional(),
     disk_path: z.string().max(MAX_HANGAR_DISK_PATH_LENGTH).nullable().optional(),
     reason: z.string().trim().min(1).max(MAX_HANGAR_FAILURE_REASON_LENGTH).optional(),
+    agent: z.string().trim().min(1).max(MAX_HANGAR_AGENT_LENGTH).optional(),
+    model: z.string().max(MAX_HANGAR_MODEL_LENGTH).nullable().optional(),
   }),
 );
 
@@ -190,6 +194,8 @@ async function sessionsJson(db: Database, sessions: readonly HangarSession[]): P
     container: s.container,
     host: s.host,
     disk_path: s.diskPath,
+    agent: s.agent,
+    model: s.model,
     requeue_reason: s.requeueReason,
     failure_reason: s.failureReason,
     claimed_by: s.claimedBy,
@@ -284,6 +290,8 @@ export function createHangarHandler({ db, readOnly = false, shutdownSignal, clai
         ...(body.host === undefined ? {} : { host: body.host }),
         ...(body.disk_path === undefined ? {} : { diskPath: body.disk_path }),
         ...(body.reason === undefined ? {} : { reason: body.reason }),
+        ...(body.agent === undefined ? {} : { agent: body.agent }),
+        ...(body.model === undefined ? {} : { model: body.model }),
       });
       sendJson(res, 200, { session: await sessionJson(db, result.session) });
     },

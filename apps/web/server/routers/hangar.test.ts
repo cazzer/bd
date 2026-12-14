@@ -149,7 +149,7 @@ describe("hangarSessions", () => {
     const second = (await requestSession(db, { repo: "test/repo", workItemId, flavor: "display-browser", actor: PERSON, requestedAt: later })).session;
     // Ended and holding a disk, as hangar would leave it, written straight to the store.
     await upsertNodes(db, run, [
-      { nodeType: "hangar_session", sourceSystem: "hangar", externalId: first.externalId, title: first.title, metadata: { state: "failed", flavor: "headless", repo: "test/repo", claimed_by: HANGAR, container: "c-1", host: "h-1", disk_path: "/disks/t.img", failure_reason: "worker exited 3" } },
+      { nodeType: "hangar_session", sourceSystem: "hangar", externalId: first.externalId, title: first.title, metadata: { state: "failed", flavor: "headless", repo: "test/repo", claimed_by: HANGAR, container: "c-1", host: "h-1", disk_path: "/disks/t.img", failure_reason: "worker exited 3", agent: "codex", model: "gpt-5.5" } },
     ]);
     await caller("human", { client: PERSON }).hangarSessionOutcome({ id: first.id, outcome: "tabled" });
 
@@ -158,7 +158,8 @@ describe("hangarSessions", () => {
     expect(listed.sessions.map((s) => s.id)).toEqual([first.id, second.id]);
     expect(listed.sessions[0]).toMatchObject({ state: "failed", flavor: "headless", outcome: "tabled", outcomeBy: PERSON, released: false, diskHeld: true, container: "c-1", host: "h-1", failureReason: "worker exited 3" });
     expect(listed.sessions[0]!.updatedAt).toMatch(ISO);
-    expect(listed.sessions[1]).toMatchObject({ state: "queued", flavor: "display-browser", outcome: null, outcomeAt: null, released: false, diskHeld: false, container: null, requestedAt: later.toISOString() });
+    expect(listed.sessions[0]).toMatchObject({ agent: "codex", model: "gpt-5.5" });
+    expect(listed.sessions[1]).toMatchObject({ state: "queued", flavor: "display-browser", agent: null, model: null, outcome: null, outcomeAt: null, released: false, diskHeld: false, container: null, requestedAt: later.toISOString() });
     expect(Object.keys(listed.sessions[0]!)).not.toContain("diskPath");
     // Why the queued one waits depends on every hangar checked in, so only its shape is ours to assert.
     expect(listed.sessions[0]!.waiting).toBeNull();

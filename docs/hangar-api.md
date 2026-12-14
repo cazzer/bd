@@ -62,6 +62,8 @@ Every endpoint that returns a session uses this shape. Times are UTC ISO-8601 wi
   "container": "c-12",
   "host": "hangar-linux",
   "disk_path": "/var/lib/hangar/disks/3f0c2a9e.img",
+  "agent": "codex",
+  "model": "gpt-5.5",
   "requeue_reason": null,
   "failure_reason": null,
   "claimed_by": "hangar-desktop",
@@ -82,6 +84,7 @@ Every endpoint that returns a session uses this shape. Times are UTC ISO-8601 wi
 | `repo` | string | The repository to work in, as the requester named it (e.g. `owner/name`). It is free text that Breakdown does not check, so hangar must check it against its allowlist before cloning (see [the claim](#post-hangarv1claim--scope-hangar)). |
 | `work_item` | object or null | The work item the session runs for. `id` is Breakdown's node id. `external_id` and `source_system` say where it came from (for a beads issue, `source_system` is `beads`). `null` only if the link was removed. |
 | `container`, `host`, `disk_path` | string or null | Where it runs, as hangar last reported it. |
+| `agent`, `model` | string or null | Which agent ran the session (`claude`, `codex`, ...) and its model, as hangar reported them with [`PATCH`](#patch-hangarv1sessionsid--scope-hangar). `model` is `null` for the agent's default model, which hangar does not know. Both are `null` until reported (older hangars never report them), and they are display only. Cleared when the session is requeued. |
 | `requeue_reason` | string or null | Why it was last given back to the queue: the reason hangar sent, or `claimer disconnected before receiving the claim` when Breakdown gave it back itself (see [Long-poll](#long-poll)). Cleared when it is claimed again. |
 | `failure_reason` | string or null | Why it failed: the `reason` hangar sent with `state: "failed"` (see [`PATCH`](#patch-hangarv1sessionsid--scope-hangar)), or why a claim could not take it and set it `failed` (see [the claim](#post-hangarv1claim--scope-hangar)). `null` otherwise, including a session hangar reported `failed` without a reason. |
 | `claimed_by` | string or null | The name of the hangar that holds it: the client name of that hangar's token. `null` while queued. |
@@ -178,14 +181,15 @@ Status codes: `200`, `400 invalid_json` / `invalid_request`, `401`, `403 forbidd
 
 Reports a session's state and where it runs. Only the hangar that claimed the session may change it. Every change is recorded in the session's history, attributed to your hangar.
 
-Request (every field optional, at least one of `state`, `container`, `host`, `disk_path` required):
+Request (every field optional, at least one of `state`, `container`, `host`, `disk_path`, `agent`, `model` required):
 
 ```json
-{ "state": "running", "container": "c-12", "host": "hangar-linux", "disk_path": "/var/lib/hangar/disks/3f0c2a9e.img" }
+{ "state": "running", "container": "c-12", "host": "hangar-linux", "disk_path": "/var/lib/hangar/disks/3f0c2a9e.img", "agent": "codex", "model": "gpt-5.5" }
 ```
 
 - `state`: the state to move to. The [state machine](#session-state-machine) decides which moves are allowed. Sending the current state is allowed, and leaves the state as it is while you update the other fields. Omitting it updates only the other fields, and that is allowed on an ended (`stopped` or `failed`) session too, within the rules below.
 - `container`, `host` (string, at most 200 characters), `disk_path` (string, at most 1,024 characters): a string sets the field, `null` or `""` clears it, and an omitted field is left as it is. Values are trimmed and must not contain control characters. Clearing `container` and `disk_path` on an ended session is how you acknowledge a release (see [Releasing sessions](#releasing-sessions)).
+- `agent` (string, 1–64 characters, e.g. `claude` or `codex`) and `model` (string, 1–200 characters, or `null`): which agent the session runs and with which model. Optional on any `PATCH`; send them with `running`. `model: null` (or leaving it out) means the agent's default model, which you may not know, and `null` or `""` clears a model reported earlier. A later `PATCH` that omits them leaves them as they are. Values are trimmed, `agent` must not be blank, and neither may contain control characters, or the request is a `400 invalid_request`. An older Breakdown drops both as unknown fields (see [Versioning](#versioning)), so sending them is always safe. On a released session they follow the rule below for `host`: only a clear or the value already held is taken.
 - `reason` (string, 1–500 characters): why you failed the session, for example `git clone exited 128` or `repo "x/y" is not on this hangar's allowlist`. Used only with `state: "failed"`, and stored as the session's `failure_reason` on the move into `failed`; there it must be 1–500 characters, or the request is a `400 invalid_request`. A repeated `failed` report on a session that is already `failed` keeps the reason stored first. Sent with any other `state`, or without one, it is ignored like any unused field (see [Versioning](#versioning)).
 - `outcome` is not a field of this request. Only a person sets it, so a sent `outcome` is ignored like any unknown field.
 
@@ -200,7 +204,7 @@ Moving to `stopped` or `failed` revokes the session token in the same transactio
 On an ended (`stopped` or `failed`) session, a `PATCH` is refused with `409 session_ended`, and nothing changes, when it would:
 
 - set `container` or `disk_path` to a value: on an ended session they only clear (`null`), so a released session is never un-released. Re-sending the value a field already holds is no change, and is answered `200`;
-- change anything but a clear on a released session (`released: true`), `host` included. Clearing is still taken, so the acknowledgement, and the same acknowledgement repeated after a lost answer, both answer `200`;
+- change anything but a clear on a released session (`released: true`), `host`, `agent`, `model` included. Clearing is still taken, so the acknowledgement, and the same acknowledgement repeated after a lost answer, both answer `200`;
 - clear a `disk_path` the session still holds before a person has set its `outcome`. That is the release acknowledgement, and there is nothing to acknowledge until a person has decided. Clearing `container` alone is allowed.
 
 Status codes:
@@ -215,7 +219,7 @@ Status codes:
 
 ### `POST /hangar/v1/sessions/:id/requeue` — scope `hangar`
 
-Gives a claimed session back to the queue when you cannot start it, for example because there is no disk budget or the image failed to pull. The session becomes `queued` again with `requeue_reason` set. Its `claimed_by`, `claimed_at`, `container`, `host`, and `disk_path` are cleared, and its session token is revoked. It keeps its `requested_at`, so it keeps its place in line, and the next matching claim, yours or another hangar's, can take it. You can requeue only from `claimed`. Once a session is `running`, end it with `failed` instead.
+Gives a claimed session back to the queue when you cannot start it, for example because there is no disk budget or the image failed to pull. The session becomes `queued` again with `requeue_reason` set. Its `claimed_by`, `claimed_at`, `container`, `host`, `disk_path`, `agent`, and `model` are cleared, and its session token is revoked. It keeps its `requested_at`, so it keeps its place in line, and the next matching claim, yours or another hangar's, can take it. You can requeue only from `claimed`. Once a session is `running`, end it with `failed` instead.
 
 Request:
 

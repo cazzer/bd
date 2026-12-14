@@ -289,6 +289,41 @@ describe("POST /hangar/v1/claim", () => {
 });
 
 describe("PATCH /hangar/v1/sessions/:id and GET /hangar/v1/sessions", () => {
+  it("accepts agent and model with any PATCH, returns them, keeps them across a later PATCH, and reads a null model as the agent's default", async () => {
+    const mine = await queued();
+    await claim(mine.id);
+    const running = await patch(mine.id, { state: "running", container: "c-1", agent: "codex", model: "gpt-5.5" });
+    expect(running.status, running.body).toBe(200);
+    expect(running.json["session"]).toMatchObject({ state: "running", agent: "codex", model: "gpt-5.5" });
+    expect(await metadataOf(mine.id)).toMatchObject({ agent: "codex", model: "gpt-5.5" });
+
+    const later = await patch(mine.id, { host: "hangar-linux" });
+    expect(later.json["session"]).toMatchObject({ host: "hangar-linux", agent: "codex", model: "gpt-5.5" });
+    const stopped = await patch(mine.id, { state: "stopped" });
+    expect(stopped.json["session"]).toMatchObject({ state: "stopped", agent: "codex", model: "gpt-5.5" });
+
+    const other = await queued();
+    await claim(other.id);
+    const defaulted = await patch(other.id, { state: "running", agent: "claude", model: null });
+    expect(defaulted.status, defaulted.body).toBe(200);
+    expect(defaulted.json["session"]).toMatchObject({ agent: "claude", model: null });
+    const listed = await send("/hangar/v1/sessions?state=running&limit=200", { token: tokens[HANGAR_A] });
+    expect((listed.json["sessions"] as { id: string }[]).find((s) => s.id === other.id)).toMatchObject({ agent: "claude", model: null });
+  });
+
+  it("refuses an over-long, blank, or non-string agent or model with invalid_request, changing nothing", async () => {
+    const mine = await queued();
+    await claim(mine.id);
+    const before = await metadataOf(mine.id);
+    for (const body of [{ agent: "a".repeat(65) }, { model: "m".repeat(201) }, { agent: "" }, { agent: "  " }, { agent: null }, { agent: 7 }, { model: 7 }, { agent: "co\u0007dex" }]) {
+      const sent = await patch(mine.id, { state: "running", ...body });
+      expect(sent.status, JSON.stringify(body)).toBe(400);
+      expect(errorCode(sent), JSON.stringify(body)).toBe("invalid_request");
+    }
+    expect(await metadataOf(mine.id)).toEqual(before);
+    expect((await patch(mine.id, { agent: "a".repeat(64), model: "m".repeat(200) })).status).toBe(200);
+  });
+
   it("reports placement and state, lists only the caller's sessions, refuses another hangar and a backwards move, and revokes the token on stop", async () => {
     const mine = await queued();
     const { token } = await claim(mine.id);
@@ -298,6 +333,9 @@ describe("PATCH /hangar/v1/sessions/:id and GET /hangar/v1/sessions", () => {
     const running = await patch(mine.id, { state: "running", container: "c-12", host: "hangar-linux", disk_path: `/var/lib/hangar/disks/${mine.id}.img` });
     expect(running.status, running.body).toBe(200);
     expect(running.json["session"]).toMatchObject({ id: mine.id, state: "running", container: "c-12", host: "hangar-linux", disk_path: `/var/lib/hangar/disks/${mine.id}.img` });
+
+    // Older hangars send neither: both read null.
+    expect(running.json["session"]).toMatchObject({ agent: null, model: null });
 
     const cleared = await patch(mine.id, { host: null });
     expect(cleared.json["session"]).toMatchObject({ state: "running", host: null, container: "c-12" });
@@ -430,6 +468,28 @@ describe("releasing sessions", () => {
       expect(acked.status, acked.body).toBe(200);
       expect(acked.json["session"]).toMatchObject({ container: null, disk_path: null, outcome: "tabled", released: true });
     }
+  });
+
+  it("on a released session a changed agent is refused, the held value is a no-op, and a null model clears", async () => {
+    const { id } = await queued();
+    await claim(id);
+    expect((await patch(id, { state: "running", disk_path: `/disks/${id}.img`, agent: "codex", model: "gpt-5.5" })).status).toBe(200);
+    expect((await patch(id, { state: "stopped" })).status).toBe(200);
+    await setHangarSessionOutcome(db, { id, outcome: "tabled", actor: PERSON });
+    expect((await patch(id, { disk_path: null })).status).toBe(200);
+    expect(((await metadataOf(id)) as Record<string, unknown>)["agent"]).toBe("codex");
+
+    const refused = await patch(id, { agent: "claude" });
+    expect(refused.status, refused.body).toBe(409);
+    expect(refused.json.error).toMatchObject({ code: "session_ended" });
+    expect(await metadataOf(id)).toMatchObject({ agent: "codex", model: "gpt-5.5" });
+
+    const same = await patch(id, { agent: "codex", model: "gpt-5.5" });
+    expect(same.status, same.body).toBe(200);
+    expect(same.json["session"]).toMatchObject({ agent: "codex", model: "gpt-5.5", released: true });
+    const cleared = await patch(id, { model: null });
+    expect(cleared.status, cleared.body).toBe(200);
+    expect(cleared.json["session"]).toMatchObject({ agent: "codex", model: null });
   });
 
   it("a repeated failed report keeps the first reason", async () => {

@@ -112,6 +112,10 @@ export interface HangarSessionDto {
   diskHeld: boolean;
   container: string | null;
   host: string | null;
+  /** The agent hangar reports it ran ("claude", "codex"), null until reported. */
+  agent: string | null;
+  /** Its model; null is the agent's default (or not reported). */
+  model: string | null;
   failureReason: string | null;
   requeueReason: string | null;
   /** When it was requested. */
@@ -147,6 +151,8 @@ const hangarSessionsProcedure = humanProcedure.input(hangarSessionsInputSchema).
         diskHeld: s.diskPath !== null,
         container: s.container,
         host: s.host,
+        agent: s.agent,
+        model: s.model,
         failureReason: s.failureReason,
         requeueReason: s.requeueReason,
         requestedAt: s.occurredAt,
