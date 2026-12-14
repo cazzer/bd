@@ -172,6 +172,9 @@ describe("normalizeHangarSessionMetadata", () => {
     [{ ...base, outcome: true }, "outcome"],
     [{ ...base, outcome_at: "later" }, "outcome_at"],
     [{ ...base, outcome_by: "x".repeat(201) }, "outcome_by"],
+    [{ ...base, agent: "x".repeat(65) }, "agent"],
+    [{ ...base, model: "x".repeat(201) }, "model"],
+    [{ ...base, agent: 7 }, "agent"],
   ])("refuses %j naming %s", (metadata, field) => {
     const refused = (() => {
       try {
@@ -374,6 +377,28 @@ describe("updateSession and requeueSession", () => {
     expect(await stateOf(session.id)).toEqual(before);
   });
 
+  it("stores the agent and model, keeps them across a later state update, clears a null model, and refuses over-long values", async () => {
+    const { session, hangar } = await claimed("modeler");
+    expect(session).toMatchObject({ agent: null, model: null });
+    const running = await updateSession(db, { hangar, id: session.id, state: "running", agent: " codex ", model: "gpt-5.5" });
+    expect(running.session).toMatchObject({ state: "running", agent: "codex", model: "gpt-5.5" });
+    expect(await stateOf(session.id)).toMatchObject({ agent: "codex", model: "gpt-5.5" });
+
+    const moved = await updateSession(db, { hangar, id: session.id, host: "hangar-linux" });
+    expect(moved.session).toMatchObject({ agent: "codex", model: "gpt-5.5" });
+    const defaulted = await updateSession(db, { hangar, id: session.id, model: null });
+    expect(defaulted.session).toMatchObject({ agent: "codex", model: null });
+    expect(await stateOf(session.id)).not.toHaveProperty("model");
+
+    for (const [input, field] of [[{ agent: "x".repeat(65) }, "agent"], [{ model: "x".repeat(201) }, "model"]] as const) {
+      const refused = await updateSession(db, { hangar, id: session.id, ...input }).catch((e: unknown) => e);
+      expect(refused).toBeInstanceOf(InvalidHangarSessionError);
+      expect((refused as InvalidHangarSessionError).field).toBe(field);
+    }
+    const stopped = await updateSession(db, { hangar, id: session.id, state: "stopped" });
+    expect(stopped.session).toMatchObject({ state: "stopped", agent: "codex", model: null });
+  });
+
   it("failed revokes the token too, and a field update keeps the state", async () => {
     const { session, hangar, token } = await claimed("failer");
     const moved = await updateSession(db, { hangar, id: session.id, host: "hangar-linux" });
@@ -420,9 +445,9 @@ describe("updateSession and requeueSession", () => {
 
   it("requeue returns the session with its reason and place in line, revokes its token, and the next claim takes it", async () => {
     const { session, hangar, token } = await claimed("requeuer");
-    await updateSession(db, { hangar, id: session.id, host: "hangar-linux" });
+    await updateSession(db, { hangar, id: session.id, host: "hangar-linux", agent: "claude", model: "opus" });
     const requeued = await requeueSession(db, { hangar, id: session.id, reason: "disk budget full" });
-    expect(requeued.session).toMatchObject({ state: "queued", requeueReason: "disk budget full", claimedBy: null, claimedAt: null, host: null, occurredAt: session.occurredAt });
+    expect(requeued.session).toMatchObject({ state: "queued", requeueReason: "disk budget full", claimedBy: null, claimedAt: null, host: null, agent: null, model: null, occurredAt: session.occurredAt });
     expect(requeued.revokedTokens).toBe(1);
     expect(await verifyClientToken(db, token)).toBeNull();
 

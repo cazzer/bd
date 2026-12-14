@@ -131,6 +131,9 @@ export const MAX_HANGAR_NAME_LENGTH = 200;
 export const MAX_HANGAR_REPO_LENGTH = 200;
 export const MAX_HANGAR_FIELD_LENGTH = 200;
 export const MAX_HANGAR_DISK_PATH_LENGTH = 1024;
+/** Which agent a session ran (e.g. "claude", "codex") and its model; reported by hangar, display only. */
+export const MAX_HANGAR_AGENT_LENGTH = 64;
+export const MAX_HANGAR_MODEL_LENGTH = 200;
 export const MAX_HANGAR_REQUEUE_REASON_LENGTH = 500;
 export const MAX_HANGAR_FAILURE_REASON_LENGTH = 500;
 /** How many unclaimable queued sessions one claim attempt marks failed and passes over before it gives up until the next attempt. */
@@ -164,6 +167,8 @@ const KEY = {
   container: "container",
   host: "host",
   diskPath: "disk_path",
+  agent: "agent",
+  model: "model",
   requeueReason: "requeue_reason",
   failureReason: "failure_reason",
   outcome: "outcome",
@@ -178,6 +183,8 @@ const OPTIONAL_TEXT: readonly [string, number][] = [
   [KEY.container, MAX_HANGAR_FIELD_LENGTH],
   [KEY.host, MAX_HANGAR_FIELD_LENGTH],
   [KEY.diskPath, MAX_HANGAR_DISK_PATH_LENGTH],
+  [KEY.agent, MAX_HANGAR_AGENT_LENGTH],
+  [KEY.model, MAX_HANGAR_MODEL_LENGTH],
   [KEY.requeueReason, MAX_HANGAR_REQUEUE_REASON_LENGTH],
   [KEY.failureReason, MAX_HANGAR_FAILURE_REASON_LENGTH],
   [KEY.outcomeBy, MAX_HANGAR_FIELD_LENGTH],
@@ -311,6 +318,10 @@ export interface HangarSession {
   container: string | null;
   host: string | null;
   diskPath: string | null;
+  /** The agent hangar reports it ran ("claude", "codex", ...); null until reported (older hangars never do). */
+  agent: string | null;
+  /** The model hangar reports; null means the agent's default (unknown to hangar) or not reported. */
+  model: string | null;
   requeueReason: string | null;
   /** Why it failed: a claim could not take it (its stored metadata broke the contract, or its token name was held), or hangar's reason when it reported it failed. */
   failureReason: string | null;
@@ -393,6 +404,8 @@ function toSession(row: SessionRow): HangarSession {
     container: text(m, KEY.container),
     host: text(m, KEY.host),
     diskPath,
+    agent: text(m, KEY.agent),
+    model: text(m, KEY.model),
     requeueReason: text(m, KEY.requeueReason),
     failureReason: text(m, KEY.failureReason),
     outcome,
@@ -775,6 +788,9 @@ export interface UpdateSessionInput {
   container?: string | null;
   host?: string | null;
   diskPath?: string | null;
+  /** The agent and model the session runs; undefined leaves them as they are, null or "" clears (model null: the agent's default). */
+  agent?: string | null;
+  model?: string | null;
   /** Why hangar failed it (1–`MAX_HANGAR_FAILURE_REASON_LENGTH` characters); taken only with `state` "failed", stored as `failure_reason`. */
   reason?: string;
 }
@@ -845,13 +861,15 @@ export async function updateSession(db: Database, input: UpdateSessionInput): Pr
     [KEY.container, input.container, MAX_HANGAR_FIELD_LENGTH],
     [KEY.host, input.host, MAX_HANGAR_FIELD_LENGTH],
     [KEY.diskPath, input.diskPath, MAX_HANGAR_DISK_PATH_LENGTH],
+    [KEY.agent, input.agent, MAX_HANGAR_AGENT_LENGTH],
+    [KEY.model, input.model, MAX_HANGAR_MODEL_LENGTH],
   ];
   if (input.reason !== undefined && state !== "failed") {
     throw new InvalidHangarSessionError("reason", input.reason, 'is taken only with state "failed"');
   }
   const reason = input.reason === undefined ? undefined : requiredText("reason", input.reason, MAX_HANGAR_FAILURE_REASON_LENGTH);
   if (state === undefined && fields.every(([, value]) => value === undefined)) {
-    throw new InvalidHangarSessionError("update", {}, "names nothing to change: give a state, container, host, or disk_path");
+    throw new InvalidHangarSessionError("update", {}, "names nothing to change: give a state, container, host, disk_path, agent, or model");
   }
   // Each given field as the contract stores it: a string, or null to clear (null, "", or blank).
   const given: [string, string | null][] = fields.flatMap(([key, value, max]): [string, string | null][] => (value === undefined ? [] : [[key, optionalText(key, value, max) ?? null]]));
@@ -913,7 +931,7 @@ export async function requeueSession(db: Database, input: RequeueSessionInput): 
   return changeClaimedSession(db, hangar, id, "requeueSession", (current) => {
     const from = current[KEY.state] as HangarSessionState;
     if (from !== "claimed") throw new HangarTransitionError(from, "queued");
-    const { [KEY.claimedBy]: _by, [KEY.claimedAt]: _at, [KEY.container]: _c, [KEY.host]: _h, [KEY.diskPath]: _d, ...rest } = current;
+    const { [KEY.claimedBy]: _by, [KEY.claimedAt]: _at, [KEY.container]: _c, [KEY.host]: _h, [KEY.diskPath]: _d, [KEY.agent]: _a, [KEY.model]: _m, ...rest } = current;
     return { metadata: { ...rest, [KEY.state]: "queued", [KEY.requeueReason]: reason }, revoke: true };
   });
 }

@@ -1,7 +1,7 @@
 // A work item's hangar sessions in the board drawer (hangar-release, tasks.md
 // 1.4): one row per session, newest-changed first (`hangarSessions`), and
 // the section is left off while the item has none. Each row shows the
-// session's state as a chip, its flavor and host, hangar's failure reason
+// session's state as a chip, its flavor, agent and model, and host, hangar's failure reason
 // when it failed, and what became of it: the person's outcome and when,
 // then "released" (hangar has deleted or kept the disk and holds nothing
 // for it) or "disk held".
@@ -149,6 +149,11 @@ const OUTCOME_WORD: Record<Outcome, string> = { accepted: "Accepted", tabled: "T
 
 const BUTTON = "min-h-11 rounded-lg px-3 text-sm font-medium focus:outline-none focus:ring-2 focus:ring-accent disabled:opacity-60 sm:min-h-8";
 
+/** "codex · gpt-5.5" or "claude · default" (no model reported: the agent's default); null until hangar reports an agent. */
+export function agentLabel(agent: string | null, model: string | null): string | null {
+  return agent === null ? null : `${agent} · ${model ?? "default"}`;
+}
+
 interface SessionRowProps {
   session: Session;
   /** The drawer's work item: an awaiting-review session of its own is decided on its row, not linked. */
@@ -162,7 +167,7 @@ interface SessionRowProps {
 function SessionRow({ session: shown, workItemId, onWritten, onSettled }: SessionRowProps) {
   const ended = ENDED.includes(shown.state);
   const outcome = shown.outcome;
-  const where = [shown.flavor, shown.host === null ? null : `on ${shown.host}`, shown.container === null ? null : `container ${shown.container}`].filter((p) => p !== null).join(" · ");
+  const where = [shown.flavor, agentLabel(shown.agent, shown.model), shown.host === null ? null : `on ${shown.host}`, shown.container === null ? null : `container ${shown.container}`].filter((p) => p !== null).join(" · ");
 
   return (
     <li data-hangar-session={shown.id} className="rounded-lg border border-hairline bg-surface-strong px-3 py-2 text-sm">

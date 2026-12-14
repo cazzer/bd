@@ -97,6 +97,8 @@ function sessionJson(s: HangarSession, waiting: WaitingJson | null): Record<stri
     container: s.container,
     host: s.host,
     diskPath: s.diskPath,
+    agent: s.agent,
+    model: s.model,
     requeueReason: s.requeueReason,
     failureReason: s.failureReason,
     outcome: s.outcome,
@@ -179,7 +181,7 @@ export const hangarSessionsTool: ToolDef<typeof sessionsSchema> = {
     `List hangar sessions, most recently changed first: filter by states (${HANGAR_SESSION_STATES.join(", ")}), by workItemId (the work item a session runs for), ` +
     "and with releasable: true to only those a person has accepted or tabled whose disk hangar still holds. " +
     `limit is 1-${MAX_SESSIONS_LIMIT}, default ${DEFAULT_SESSIONS_LIMIT}; hasMore says more sessions matched. Each session carries its state, flavor, repo, work item, ` +
-    "who requested it, which hangar claimed it and when, where it runs (container, host, diskPath), why it was last requeued, why it failed (failureReason), " +
+    "who requested it, which hangar claimed it and when, where it runs (container, host, diskPath), which agent and model it ran (agent, e.g. claude or codex; model, null for the agent's default; both null until hangar reports them), why it was last requeued, why it failed (failureReason), " +
     "the person's outcome (accepted, tabled, or null) with when and by whom, released (hangar has deleted its disk), and waiting: on a queued session, why it waits " +
     `(kind ${HANGAR_WAIT_KINDS.join(", ")}; text is a one-line summary to show the person; since, ahead, reasons, and total as the kind has them), null on any other state. ` +
     "When a queued session waits on a full disk (disk_awaiting_review), the response carries awaitingReview once: { sessions, each with id, claimedBy, workItem " +

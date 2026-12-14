@@ -336,6 +336,17 @@ describe("brain_hangar_outcome_request and releasable sessions", () => {
     expect(releasable.sessions[0]).toMatchObject({ outcome: "tabled", outcomeBy: ACTOR, released: false, diskPath: "/disks/test.img" });
   });
 
+  it("brain_hangar_sessions carries the agent and model hangar reported, null otherwise", async () => {
+    const client = await connect();
+    const item = await workItem("Agent fixture");
+    const plain = await endedSession("stopped", item);
+    const reported = await endedSession("running", item);
+    await db.execute(sql`UPDATE nodes SET metadata = metadata || '{"agent":"codex","model":"gpt-5.5"}'::jsonb WHERE id = ${reported}::uuid`);
+    const byId = new Map((await call(client, "brain_hangar_sessions", { workItemId: item })).sessions.map((s: { id: string }) => [s.id, s]));
+    expect(byId.get(plain)).toMatchObject({ agent: null, model: null });
+    expect(byId.get(reported)).toMatchObject({ agent: "codex", model: "gpt-5.5" });
+  });
+
   it("refuses a session that has not ended, naming its state, and filing nothing", async () => {
     const client = await connect();
     const sessionId = await endedSession("running");
