@@ -318,8 +318,8 @@ After a `session` message the item belongs to a local session. Later decisions o
 | Body field | Meaning |
 | --- | --- |
 | `text` | The message, 1–4000 characters, exactly as sent (trimmed). May span lines. |
-| `from` | A short, human-readable name for the sender: the name of the client token that sent it (for example `lead`), or `human` when it came from the local person. |
-| `text_for_agent` | A ready-made line for the running agent: `[hangar message from <from>] <text>`. Pass it to the agent verbatim. |
+| `from` | A short, human-readable name for the sender: the name of the client token that sent it (for example `lead`); for a tokenless local session, the connected client's own name without its version; `human` only when the client gave no name at all. |
+| `text_for_agent` | A ready-made message for the running agent: `[hangar message from <from>] <text>`. If `text` spans lines, every line after the first is indented with `  | `, so no later line can start with `[hangar` and pose as another sender. Pass it to the agent verbatim. `text` stays exactly as sent. |
 
 A note is an instruction from the person or their driver, so the agent should treat it as overriding the work item where they conflict. Breakdown does not interrupt the agent, and nothing says when it reads the note.
 
@@ -329,7 +329,7 @@ A note is an instruction from the person or their driver, so the agent should tr
 | --- | --- |
 | `reason` | Why, 1–500 characters. The same as the session's `cancel_reason`. |
 | `from` | The sender's short name, as for `note`. |
-| `text` | A ready-made line: `[hangar cancel from <from>] <reason>`. |
+| `text` | A ready-made message: `[hangar cancel from <from>] <reason>`, with continuation lines indented with `  | ` as for `note`'s `text_for_agent`. |
 
 The session object carries the same fact as `cancel_requested_at` and `cancel_reason`, which is what hangar acts on (see [Cancelling a session](#cancelling-a-session)). The worker may act on the message sooner than hangar does.
 

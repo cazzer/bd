@@ -28,7 +28,7 @@ This is the one outcome Breakdown sets without a person, so the invariant is sta
 
 ### 4. A requested cancel is never undone by a requeue
 
-Hangar may requeue a `claimed` session (it could not start it, or the claimer disconnected) after a cancel was requested. Requeueing would put a cancelled session back in line, so `requeueSession` ends it the way a queued cancel does, and the response says `failed`. Hangar's contract says to report `failed` itself on seeing the request; this only closes the gap when it could not.
+Hangar may requeue a `claimed` session (it could not start it, or the claimer disconnected) after a cancel was requested. Requeueing would put a cancelled session back in line, so `requeueSession` ends it the way a queued cancel does, and the response says `failed`. Hangar's contract says to report `failed` itself on seeing the request; this only closes the gap when it could not. The revision's actor is hangar (it made the write), while `outcome_by` and `cancel_requested_by` name the canceller; `outcome_at` is the database's clock, like every session instant.
 
 ### 5. Idempotence and the ended refusal
 
@@ -40,7 +40,7 @@ A note writes no node revision: messages are delivery, not knowledge, and the se
 
 ### 7. `from`
 
-`from` is a short name: the token client's name when the session came in with a token (`<client> via <software> <version>` → `<client>`), else the MCP client's name without its version, `human` when unknown, cut to 80 characters. `text_for_agent` is `[hangar message from <from>] <text>` and the cancel's `text` is `[hangar cancel from <from>] <reason>`, so a worker can pass either to an agent verbatim.
+`from` is a short name: the token client's name when the session came in with a token (`<client> via <software> <version>` → `<client>`), else the MCP client's name without its version, `human` when unknown, cut to 80 characters. `text_for_agent` is `[hangar message from <from>] <text>` and the cancel's `text` is `[hangar cancel from <from>] <reason>`, so a worker can pass either to an agent verbatim. A text of several lines has every line after the first indented with `  | ` (any line break: CRLF, CR, NEL, LS, PS), so a sender cannot forge a `[hangar message from <someone else>]` line; `text` and `reason` themselves stay raw.
 
 ### 8. Tool argument names
 
