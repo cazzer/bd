@@ -15,7 +15,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { closeIngestRun, openIngestRun, requestInboxItem, requestSession, upsertNodes, type IngestRunHandle } from "@breakdown/core";
 import { createDb, createPool, edges, ingestRuns, nodes, resolveDatabaseUrl, type Database } from "@breakdown/db";
-import { and, eq, inArray, like } from "drizzle-orm";
+import { and, eq, inArray, like, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createServer, type CreateServerOptions } from "./server.js";
 
@@ -85,13 +85,15 @@ async function session(): Promise<string> {
 }
 
 describe("a session-bound server", () => {
-  it("neither lists nor runs brain_merge, brain_hangar_request, and brain_hangar_outcome_request, and serves the other tools", async () => {
+  it("neither lists nor runs brain_merge, brain_hangar_request, brain_hangar_outcome_request, brain_hangar_message, and brain_hangar_cancel, and serves the other tools", async () => {
     const hangarSessionId = randomUUID();
     const client = await connect({ hangarSessionId });
     const names = (await client.listTools()).tools.map((t) => t.name);
     expect(names).not.toContain("brain_merge");
     expect(names).not.toContain("brain_hangar_request");
     expect(names).not.toContain("brain_hangar_outcome_request");
+    expect(names).not.toContain("brain_hangar_message");
+    expect(names).not.toContain("brain_hangar_cancel");
     expect(names).toEqual(expect.arrayContaining(["brain_write", "brain_link", "brain_search", "brain_hangar_sessions"]));
 
     const [a, b] = [await fixture("dupe a", "doc"), await fixture("dupe b", "doc")];
@@ -100,6 +102,11 @@ describe("a session-bound server", () => {
     const ended = randomUUID();
     expect(await refusal(client, "brain_hangar_outcome_request", { sessionId: ended, outcome: "tabled", note: "my own disk" })).toContain("'brain_hangar_outcome_request' is not available");
     expect(await db.select({ id: nodes.id }).from(nodes).where(and(eq(nodes.sourceSystem, "inbox"), eq(nodes.externalId, `hangar-outcome:${ended}`)))).toEqual([]);
+    const queued = await session();
+    expect(await refusal(client, "brain_hangar_message", { session_id: queued, text: "from a worker" })).toContain("'brain_hangar_message' is not available");
+    expect(await refusal(client, "brain_hangar_cancel", { session_id: queued, reason: "from a worker" })).toContain("'brain_hangar_cancel' is not available");
+    expect(await db.execute(sql`SELECT 1 FROM hangar_messages WHERE session_id = ${queued}::uuid`).then((r) => r.rows)).toEqual([]);
+    expect(await db.execute(sql`SELECT 1 FROM nodes WHERE id = ${queued}::uuid AND metadata ? 'cancel_requested_at'`).then((r) => r.rows)).toEqual([]);
     const [row] = await db.select({ mergedInto: nodes.mergedInto }).from(nodes).where(eq(nodes.id, a));
     expect(row?.mergedInto).toBeNull();
 
@@ -108,7 +115,7 @@ describe("a session-bound server", () => {
 
   it("is the only kind narrowed: a host-minted token's server lists both", async () => {
     const names = (await (await connect({ tokenClient: "laptop" })).listTools()).tools.map((t) => t.name);
-    expect(names).toEqual(expect.arrayContaining(["brain_merge", "brain_hangar_request", "brain_hangar_outcome_request"]));
+    expect(names).toEqual(expect.arrayContaining(["brain_merge", "brain_hangar_request", "brain_hangar_outcome_request", "brain_hangar_message", "brain_hangar_cancel"]));
   });
 });
 

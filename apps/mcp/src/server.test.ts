@@ -134,12 +134,14 @@ const BOGUS_ID = "00000000-0000-0000-0000-000000000000";
 // --- Tool listing (spec: "No arbitrary SQL from the model", "Read-only mode") ---
 
 describe("tool listing", () => {
-  it("advertises all sixteen tools with object-shaped input schemas, and no SQL passthrough tool", async () => {
+  it("advertises all eighteen tools with object-shaped input schemas, and no SQL passthrough tool", async () => {
     const { client } = await connectClient();
     const { tools } = await client.listTools();
     const names = tools.map((t) => t.name).sort();
     expect(names).toEqual([
       "brain_get",
+      "brain_hangar_cancel",
+      "brain_hangar_message",
       "brain_hangar_outcome_request",
       "brain_hangar_request",
       "brain_hangar_sessions",

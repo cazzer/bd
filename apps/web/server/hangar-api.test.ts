@@ -17,7 +17,7 @@
 import { randomUUID } from "node:crypto";
 import { createServer, request, type IncomingHttpHeaders, type Server } from "node:http";
 import type { AddressInfo, Socket } from "node:net";
-import { appendHangarMessage, closeIngestRun, createClientToken, openIngestRun, requestSession, setHangarSessionOutcome, upsertNodes, verifyClientToken, type IngestRunHandle } from "@breakdown/core";
+import { appendHangarMessage, cancelHangarSession, closeIngestRun, createClientToken, openIngestRun, requestSession, sendHangarNote, setHangarSessionOutcome, upsertNodes, verifyClientToken, type IngestRunHandle } from "@breakdown/core";
 import { clientTokens, createDb, createPool, hangarCheckIns, hangarMessages, nodes, resolveDatabaseUrl, type Database } from "@breakdown/db";
 import { createHTTPHandler } from "@trpc/server/adapters/standalone";
 import { and, eq, inArray, like, sql } from "drizzle-orm";
@@ -469,6 +469,56 @@ describe("releasing sessions", () => {
     const failed = await patch(id, { state: "failed", reason: "git clone exited 128" });
     expect(failed.status, failed.body).toBe(200);
     expect(failed.json["session"]).toMatchObject({ state: "failed", failure_reason: "git clone exited 128" });
+  });
+});
+
+describe("notes and cancels (hangar-session-control)", () => {
+  const CALLER = `${PREFIX}-driver via claude-code 1.0.0`;
+
+  it("serves cancel_requested_at and cancel_reason, null until asked, on claim, PATCH, and the listing", async () => {
+    const { id } = await queued();
+    const { session } = await claim(id);
+    expect(session).toMatchObject({ cancel_requested_at: null, cancel_reason: null });
+    expect((await patch(id, { state: "running" })).json["session"]).toMatchObject({ cancel_requested_at: null, cancel_reason: null });
+
+    const cancelled = await cancelHangarSession(db, { id, reason: "Wants a shorter run.", actor: CALLER });
+    expect(cancelled.result).toBe("requested");
+    const listed = await send("/hangar/v1/sessions", { token: tokens[HANGAR_A] });
+    const mine = (listed.json["sessions"] as Record<string, unknown>[]).find((s) => s["id"] === id);
+    expect(mine).toMatchObject({ state: "running", cancel_requested_at: cancelled.session.cancelRequestedAt, cancel_reason: "Wants a shorter run." });
+    expect(mine!["cancel_requested_at"]).toMatch(/Z$/);
+    // Hangar's own later reports keep the request.
+    expect((await patch(id, { state: "stopped" })).json["session"]).toMatchObject({ state: "stopped", cancel_reason: "Wants a shorter run." });
+  });
+
+  it("delivers a note and a cancel to the worker's message stream in the documented shapes, after any earlier messages", async () => {
+    const { id } = await queued();
+    const { token } = await claim(id);
+    const earlier = await appendMessage(id, { n: 1 });
+    const note = await sendHangarNote(db, { id, text: "Aim for day 120.", actor: CALLER });
+    const cancel = await cancelHangarSession(db, { id, reason: "Enough.", actor: CALLER });
+
+    const read = await send("/hangar/v1/messages", { token });
+    expect(read.status, read.body).toBe(200);
+    expect(read.json).toEqual({
+      messages: [
+        { id: earlier, kind: "test", body: { n: 1 }, created_at: expect.any(String) },
+        { id: note.messageId, kind: "note", body: { text: "Aim for day 120.", from: `${PREFIX}-driver`, text_for_agent: `[hangar message from ${PREFIX}-driver] Aim for day 120.` }, created_at: expect.any(String) },
+        { id: cancel.messageId, kind: "cancel", body: { reason: "Enough.", from: `${PREFIX}-driver`, text: `[hangar cancel from ${PREFIX}-driver] Enough.` }, created_at: expect.any(String) },
+      ],
+      cursor: cancel.messageId,
+    });
+  });
+
+  it("a queued session cancelled before any claim is failed and released, and a claim finds nothing", async () => {
+    const { id } = await queued();
+    await cancelHangarSession(db, { id, reason: "Duplicate.", actor: CALLER });
+    among = [id];
+    const claimed = await send("/hangar/v1/claim", { token: tokens[HANGAR_A], body: { flavors: ["headless"] } });
+    among = [];
+    expect(claimed.json).toEqual({ session: null });
+    const stored = await db.execute<{ metadata: Record<string, unknown> }>(sql`SELECT metadata FROM nodes WHERE id = ${id}::uuid`);
+    expect(stored.rows[0]!.metadata).toMatchObject({ state: "failed", outcome: "tabled", failure_reason: `cancelled by ${PREFIX}-driver: Duplicate.` });
   });
 });
 

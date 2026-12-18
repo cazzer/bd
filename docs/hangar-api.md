@@ -70,7 +70,9 @@ Every endpoint that returns a session uses this shape. Times are UTC ISO-8601 wi
   "outcome": null,
   "outcome_at": null,
   "outcome_by": null,
-  "released": false
+  "released": false,
+  "cancel_requested_at": null,
+  "cancel_reason": null
 }
 ```
 
@@ -91,6 +93,8 @@ Every endpoint that returns a session uses this shape. Times are UTC ISO-8601 wi
 | `outcome_at` | time or null | When the outcome was last set. |
 | `outcome_by` | string or null | Who set it: the person's client name, or `human` for the local person. |
 | `released` | boolean | Outcome set and no disk held (hangar acknowledged the release, or the session never had a disk): `outcome` is set and `disk_path` is `null`, so hangar holds nothing for the session. Computed; never sent by a client. |
+| `cancel_requested_at` | time or null | When someone asked to cancel the session (Breakdown's clock), or `null` when nobody has. Set on a `claimed` or `running` session, it means: stop it (see [Cancelling a session](#cancelling-a-session)). The first request wins and the field never changes after that. Hangar never sets it. |
+| `cancel_reason` | string or null | Why, in the requester's words (1–500 characters). `null` with `cancel_requested_at`. |
 
 ### `POST /hangar/v1/check-in` — scope `hangar`
 
@@ -217,6 +221,8 @@ Status codes:
 
 Gives a claimed session back to the queue when you cannot start it, for example because there is no disk budget or the image failed to pull. The session becomes `queued` again with `requeue_reason` set. Its `claimed_by`, `claimed_at`, `container`, `host`, and `disk_path` are cleared, and its session token is revoked. It keeps its `requested_at`, so it keeps its place in line, and the next matching claim, yours or another hangar's, can take it. You can requeue only from `claimed`. Once a session is `running`, end it with `failed` instead.
 
+If someone asked to cancel the session while you held it (`cancel_requested_at` is set), it does not rejoin the queue: the requeue ends it as `failed` with `failure_reason` `cancelled by <who>: <reason>`, released like a cancelled queued session (see [Cancelling a session](#cancelling-a-session)), and the response shows that. Prefer reporting `failed` with `reason: "cancelled: <reason>"` yourself when you see the request before you start it.
+
 Request:
 
 ```json
@@ -291,7 +297,7 @@ Status codes: `200`, `400 invalid_request` (a bad `after` or `wait_s`), `401` (t
 
 #### Message kinds
 
-`kind` says how to read `body`. Today there is one kind. Ignore kinds you don't know, since new ones may be added within v1.
+`kind` says how to read `body`. Today the kinds are `inbox_decision`, `note`, and `cancel`. Ignore kinds you don't know, since new ones may be added within v1.
 
 `inbox_decision`: a person acted on an inbox item this session filed. The worker files items through the web API's `inboxRequest` with its session token, for example `bin/inbox request` with `BREAKDOWN_TOKEN` set.
 
@@ -307,7 +313,42 @@ Status codes: `200`, `400 invalid_request` (a bad `after` or `wait_s`), `401` (t
 
 After a `session` message the item belongs to a local session. Later decisions on it do not come here, and the worker must not complete it.
 
+`note`: someone told the session something new while it works (`brain_hangar_message`). It is sent to a `queued`, `claimed`, or `running` session, so a worker that starts on a session reads notes sent before it began, then those that arrive while it runs.
+
+| Body field | Meaning |
+| --- | --- |
+| `text` | The message, 1–4000 characters, exactly as sent (trimmed). May span lines. |
+| `from` | A short, human-readable name for the sender: the name of the client token that sent it (for example `lead`), or `human` when it came from the local person. |
+| `text_for_agent` | A ready-made line for the running agent: `[hangar message from <from>] <text>`. Pass it to the agent verbatim. |
+
+A note is an instruction from the person or their driver, so the agent should treat it as overriding the work item where they conflict. Breakdown does not interrupt the agent, and nothing says when it reads the note.
+
+`cancel`: someone asked to stop the session (`brain_hangar_cancel`). It is appended once, when the request is recorded; asking again appends nothing.
+
+| Body field | Meaning |
+| --- | --- |
+| `reason` | Why, 1–500 characters. The same as the session's `cancel_reason`. |
+| `from` | The sender's short name, as for `note`. |
+| `text` | A ready-made line: `[hangar cancel from <from>] <reason>`. |
+
+The session object carries the same fact as `cancel_requested_at` and `cancel_reason`, which is what hangar acts on (see [Cancelling a session](#cancelling-a-session)). The worker may act on the message sooner than hangar does.
+
 Decisions reach a session only while it is open. Once it is `stopped` or `failed`, nobody reads its messages. An accept or a send-back (`changes`) on an item it filed is then refused with `CONFLICT` and nothing is written: "The hangar session that filed this has ended. Hand it off to a local session or dismiss it." A remote worker's proposal never quietly turns into an execution on Breakdown's host with the person's credentials. The person can still dismiss the item, release it if it is held, or hand it off to a local session. None of these sends a message, and each one unbinds the item from the session. From then on the item is local. That is the person's explicit choice, so a later accept of a released item is an ordinary local accept.
+
+## Cancelling a session
+
+A person, or the agent driving for them, can ask for a session to stop with the MCP tool `brain_hangar_cancel` (`session_id`, `reason`). Breakdown handles it by the session's state:
+
+- **`queued`.** Breakdown ends it at once, in one transaction under the session's row lock, so it cannot race a claim: a claim that wins the row first leaves the session `claimed`, and the cancel then takes the path below; a cancel that wins leaves nothing for the claim to take. The session becomes `failed` with `failure_reason` `cancelled by <who>: <reason>`, and `cancel_requested_at`, `cancel_requested_by`, and `cancel_reason` set. It never held a container or disk, so it needs no accept or table from a person: Breakdown also records the outcome `tabled`, attributed to the canceller, which with no `disk_path` makes it `released: true`. It never counts as awaiting review, never holds a disk against the budget, and is not in the releasable list. This is the one case where Breakdown itself sets an `outcome`. It is the cancel's own consequence for a session that held nothing, not a decision about a disk. Hangar sees nothing to do: it never held the session.
+- **`claimed` or `running`.** The state does not change. Breakdown records `cancel_requested_at`, `cancel_requested_by`, and `cancel_reason` on the session and appends a `cancel` message (see [Message kinds](#message-kinds)). The first request wins: asking again changes nothing and appends nothing, and the caller is told the first request. Hangar ends the session.
+- **`stopped` or `failed`.** Refused, unless a cancel was already requested for it: then it answers with that request, so a caller can retry after a lost answer.
+
+What hangar does with a request, for sessions it holds. `GET /hangar/v1/sessions` lists `claimed` and `running` sessions by default, and each carries `cancel_requested_at` and `cancel_reason`, so each check-in is enough to see one:
+
+1. **Still starting** (`claimed`, your start-up in progress): abort the start, clean up as for a failure, and report `PATCH {"state": "failed", "reason": "cancelled: <cancel_reason>"}`.
+2. **Running.** Ask the worker to stop. It saves its work in progress (commit and push to the session's branch), files nothing, and exits cleanly, and you report `stopped` as for any end. If the worker has not exited some grace period after you first saw the request (your own setting), stop its container. A cancelled session's disk is kept like any ended session's, until a person accepts or tables it.
+
+Every cancel is a revision of the session in Breakdown's history, attributed to whoever asked.
 
 ## Releasing sessions
 
@@ -331,7 +372,7 @@ What each side can rely on:
 
 - `outcome != null` and `disk_path == null` means **released**. Hangar holds nothing for the session any more, and the session object says `released: true`. The outcome is final from then on. Breakdown may later delete the session's messages or archive it.
 - `outcome != null` and `disk_path != null` means hangar hasn't released it yet, for example because it is offline. It releases at its next check-in.
-- A session that ended before hangar gave it a disk has `disk_path: null` already, so it counts as released as soon as a person sets its outcome.
+- A session that ended before hangar gave it a disk has `disk_path: null` already, so it counts as released as soon as a person sets its outcome. A queued session that someone cancelled is the exception that needs no person: Breakdown sets `tabled` itself (see [Cancelling a session](#cancelling-a-session)).
 - Report why you failed a session with `reason` on the `PATCH` that sets `failed`. People see it as the session's `failure_reason`.
 
 ## Long-poll
@@ -373,7 +414,7 @@ stateDiagram-v2
 
 - **Who sets what.** A request (from an agent, through Breakdown) creates a `queued` session. Only a claim moves it to `claimed`, and only a requeue moves it back to `queued`. Hangar reports everything else with `PATCH`, and only the claiming hangar can.
 - **Forward only.** A `PATCH` may move a session forward along `claimed → running → stopped`, may skip `running` (`claimed → stopped`), and may set `failed` from any state except `stopped`. It cannot set `queued` or `claimed`. Any other move is `409 invalid_transition`, and the session is unchanged. `stopped` and `failed` are final.
-- **Requeue** only from `claimed`.
+- **Requeue** only from `claimed`. A cancelled queued session ends `failed` by Breakdown itself (see [Cancelling a session](#cancelling-a-session)).
 - **Token revocation.** The session token is revoked in the same transaction that moves the session to `stopped` or `failed`, or requeues it. A requeued session claimed again gets a new token. The old one stays dead.
 - Every state change is a revision of the session in Breakdown's history, attributed to the hangar that made it. A person's outcome is a revision too, attributed to that person.
 
@@ -403,7 +444,7 @@ stateDiagram-v2
   - file and complete inbox requests with the inbox scripts (`BREAKDOWN_API=<web base URL> BREAKDOWN_TOKEN=<token> bin/inbox request …`). An item filed this way is bound to the session, and the person's decision on it arrives as an `inbox_decision` message. The token can re-send and complete only items its own session filed. A key that names another session's item, or a local or ingested one, is refused, and nothing is written.
 
   It cannot decide anything a person decides: no agent write, with any token, can set an inbox item to `accepted`, `changes`, or `dismissed`, or write its feedback. A new item is always `pending`. It cannot use the hangar endpoints.
-- **What it can reach.** A session token is a full `agent` credential on MCP, minus three tools. It can read the whole store, including every inbox item, not only its session's, and it can write nodes and edges anywhere outside the reserved hangar ones. It cannot call `brain_merge`, `brain_hangar_request`, or `brain_hangar_outcome_request`. Those tools are neither listed nor run for it, so it cannot merge nodes, queue more sessions, or ask the person to release a session. Treat it as a credential that can read and write your knowledge store, and hand it only to the worker it was minted for.
+- **What it can reach.** A session token is a full `agent` credential on MCP, minus five tools. It can read the whole store, including every inbox item, not only its session's, and it can write nodes and edges anywhere outside the reserved hangar ones. It cannot call `brain_merge`, `brain_hangar_request`, `brain_hangar_outcome_request`, `brain_hangar_message`, or `brain_hangar_cancel`. Those tools are neither listed nor run for it, so it cannot merge nodes, queue more sessions, ask the person to release a session, or message or cancel any session. Treat it as a credential that can read and write your knowledge store, and hand it only to the worker it was minted for.
 - **A leaked hangar token mints these.** Anyone holding the `hangar` token can claim queued sessions and receive their session tokens. To stop that, revoke the hangar token (`pnpm -s client-token revoke <hangar name>`). Its sessions' tokens die as those sessions end. Revoke a session token on its own with `pnpm -s client-token revoke session-<id>`.
 - **Lifetime.** The token dies when the session reaches `stopped` or `failed`, or is requeued. After that, every request with it gets `401`.
 - **Lost a token?** Breakdown cannot show it again. On startup, and whenever you are unsure, call `GET /hangar/v1/sessions?state=claimed`. Requeue any `claimed` session you hold no token for, with a reason such as `"hangar restarted before starting it"`, and a later claim gets a fresh token. For a `running` session whose worker lost its token, report `failed`.

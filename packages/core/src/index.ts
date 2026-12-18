@@ -52,6 +52,7 @@ export {
   HangarSessionNotClaimedByError,
   HangarOutcomeRefusedError,
   HangarEndedSessionChangeError,
+  HangarSessionEndedError,
   ReservedInboxItemError,
   ReservedHangarNodeError,
   ReservedHangarEdgeError,
@@ -750,6 +751,9 @@ export {
   MAX_HANGAR_DISK_PATH_LENGTH,
   MAX_HANGAR_REQUEUE_REASON_LENGTH,
   MAX_HANGAR_FAILURE_REASON_LENGTH,
+  MAX_HANGAR_CANCEL_REASON_LENGTH,
+  MAX_HANGAR_NOTE_LENGTH,
+  MAX_HANGAR_SENDER_LENGTH,
   MAX_CLAIM_CANDIDATES,
   MAX_HANGAR_MESSAGE_KIND_LENGTH,
   MAX_HANGAR_CAPACITY_CHARS,
@@ -764,6 +768,9 @@ export {
   claimSession,
   updateSession,
   requeueSession,
+  sendHangarNote,
+  cancelHangarSession,
+  senderName,
   setHangarSessionOutcome,
   getSessionTakingOutcome,
   listSessions,
@@ -808,6 +815,10 @@ export {
   type AppendHangarMessageInput,
   type ReadHangarMessagesInput,
   type ReadHangarMessagesResult,
+  type SendHangarNoteInput,
+  type SendHangarNoteResult,
+  type CancelHangarSessionInput,
+  type CancelHangarSessionResult,
 } from "./hangar.js";
 
 // The laptop relay (laptop-relay change): the allowlist of commands the
