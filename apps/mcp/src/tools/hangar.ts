@@ -1,4 +1,4 @@
-// The four hangar tools (hangar-queue change, design decision 7; brain-mcp
+// The six hangar tools (hangar-queue change, design decision 7; brain-mcp
 // spec, "Hangar tools"; hangar-release): brain_hangar_request queues a
 // session for a work item, brain_hangar_status reports hangar's liveness, its
 // latest capacity and when it was reported, and the open session counts,
@@ -12,9 +12,14 @@
 // session's state or outcome, or returns a token: only a person sets an
 // outcome. brain_hangar_request and brain_hangar_outcome_request write, so
 // read-only mode refuses them; a session token is refused both
-// (server.ts SESSION_REFUSED_TOOLS).
+// (server.ts SESSION_REFUSED_TOOLS). brain_hangar_message tells an open
+// session something new and brain_hangar_cancel asks it to stop
+// (hangar-session-control): both write, so read-only mode and a session
+// token refuse them too; a cancel of a queued session ends it at once, any
+// other only records the request, which hangar acts on.
 
 import {
+  cancelHangarSession,
   explainQueuedSessions,
   getHangarStatus,
   HANGAR_FLAVORS,
@@ -22,10 +27,13 @@ import {
   HANGAR_SESSION_STATES,
   HANGAR_WAIT_KINDS,
   listSessions,
+  MAX_HANGAR_CANCEL_REASON_LENGTH,
+  MAX_HANGAR_NOTE_LENGTH,
   MAX_HANGAR_OUTCOME_NOTE_LENGTH,
   MAX_HANGAR_REPO_LENGTH,
   requestHangarOutcome,
   requestSession,
+  sendHangarNote,
   type HangarCapacity,
   type HangarSession,
   type HangarStatus,
@@ -103,6 +111,9 @@ function sessionJson(s: HangarSession, waiting: WaitingJson | null): Record<stri
     outcomeAt: s.outcomeAt,
     outcomeBy: s.outcomeBy,
     released: s.released,
+    cancelRequestedAt: s.cancelRequestedAt,
+    cancelRequestedBy: s.cancelRequestedBy,
+    cancelReason: s.cancelReason,
     waiting,
     updatedAt: s.updatedAt.toISOString(),
   };
@@ -180,7 +191,8 @@ export const hangarSessionsTool: ToolDef<typeof sessionsSchema> = {
     "and with releasable: true to only those a person has accepted or tabled whose disk hangar still holds. " +
     `limit is 1-${MAX_SESSIONS_LIMIT}, default ${DEFAULT_SESSIONS_LIMIT}; hasMore says more sessions matched. Each session carries its state, flavor, repo, work item, ` +
     "who requested it, which hangar claimed it and when, where it runs (container, host, diskPath), why it was last requeued, why it failed (failureReason), " +
-    "the person's outcome (accepted, tabled, or null) with when and by whom, released (hangar has deleted its disk), and waiting: on a queued session, why it waits " +
+    "the person's outcome (accepted, tabled, or null) with when and by whom, released (hangar has deleted its disk), cancelRequestedAt, cancelRequestedBy, and cancelReason " +
+    "(set once brain_hangar_cancel asked it to stop, else null), and waiting: on a queued session, why it waits " +
     `(kind ${HANGAR_WAIT_KINDS.join(", ")}; text is a one-line summary to show the person; since, ahead, reasons, and total as the kind has them), null on any other state. ` +
     "When a queued session waits on a full disk (disk_awaiting_review), the response carries awaitingReview once: { sessions, each with id, claimedBy, workItem " +
     "({id, externalId, title, project} or null), and diskAllocatedBytes when hangar reported it, at most 20, oldest ended first; total }. The person frees the disk by " +
@@ -250,4 +262,67 @@ export const hangarOutcomeRequestTool: ToolDef<typeof outcomeRequestSchema> = {
   },
 };
 
-export const hangarTools: ToolDef[] = [hangarRequestTool, hangarStatusTool, hangarSessionsTool, hangarOutcomeRequestTool];
+// --- brain_hangar_message ---------------------------------------------------------
+
+const sessionIdField = z.string().regex(UUID_RE, "must be a valid uuid (a hangar session id returned by brain_hangar_sessions)");
+
+const messageSchema = z.object({
+  session_id: sessionIdField,
+  text: z.string().trim().min(1).max(MAX_HANGAR_NOTE_LENGTH),
+});
+
+export const hangarMessageTool: ToolDef<typeof messageSchema> = {
+  name: "brain_hangar_message",
+  description:
+    "Tell a hangar session something new while it works: session_id (from brain_hangar_sessions) and text (1-" +
+    `${MAX_HANGAR_NOTE_LENGTH} characters: a correction, new context, or a changed scope). Allowed while the session is queued, claimed, or running; refused once it has stopped or failed. ` +
+    "The text is appended to the session's message stream as a note from this client, and the worker passes it to the agent as a line starting [hangar message from <you>] " +
+    "that overrides the work item where they conflict. It does not interrupt the agent and nothing guarantees when it is read; to stop a session, use brain_hangar_cancel. " +
+    "Returns the message id and the session's state.",
+  schema: messageSchema,
+  isWrite: true,
+  async handler(ctx: ToolContext, args) {
+    const actor = ctx.actor();
+    const sent = await sendHangarNote(ctx.db, { id: args.session_id, text: args.text, ...(actor === undefined ? {} : { actor }) });
+    return { messageId: sent.messageId, sessionId: sent.session.id, state: sent.session.state, from: sent.from };
+  },
+};
+
+// --- brain_hangar_cancel ----------------------------------------------------------
+
+const cancelSchema = z.object({
+  session_id: sessionIdField,
+  reason: z.string().trim().min(1).max(MAX_HANGAR_CANCEL_REASON_LENGTH),
+});
+
+export const hangarCancelTool: ToolDef<typeof cancelSchema> = {
+  name: "brain_hangar_cancel",
+  description:
+    "Cancel a hangar session: session_id (from brain_hangar_sessions) and reason (1-" +
+    `${MAX_HANGAR_CANCEL_REASON_LENGTH} characters, kept with the session). A queued session ends at once: it becomes failed with failureReason "cancelled by <you>: <reason>", ` +
+    "never held a disk, and needs no accept or table from the person (result \"ended\"). A claimed or running session is not ended here: the request is recorded " +
+    "(cancelRequestedAt, cancelRequestedBy, cancelReason) and sent to the worker as a cancel message, and hangar stops the session at its next check-in, saving the " +
+    "work in progress to the session's branch first (result \"requested\"). Its disk is kept until the person accepts or tables it, as for any ended session. " +
+    "Asking again returns the first request unchanged (result \"already\"). Refused for a session that has already stopped or failed without a cancel. " +
+    "Returns the result, the session's state, and the request.",
+  schema: cancelSchema,
+  isWrite: true,
+  async handler(ctx: ToolContext, args) {
+    const actor = ctx.actor();
+    const done = await cancelHangarSession(ctx.db, { id: args.session_id, reason: args.reason, ...(actor === undefined ? {} : { actor }) });
+    const s = done.session;
+    return {
+      result: done.result,
+      sessionId: s.id,
+      state: s.state,
+      cancelRequestedAt: s.cancelRequestedAt,
+      cancelRequestedBy: s.cancelRequestedBy,
+      cancelReason: s.cancelReason,
+      failureReason: s.failureReason,
+      released: s.released,
+      messageId: done.messageId,
+    };
+  },
+};
+
+export const hangarTools: ToolDef[] = [hangarRequestTool, hangarStatusTool, hangarSessionsTool, hangarOutcomeRequestTool, hangarMessageTool, hangarCancelTool];

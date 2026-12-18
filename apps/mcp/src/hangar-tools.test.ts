@@ -20,8 +20,8 @@
 import { randomUUID } from "node:crypto";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
-import { closeIngestRun, HANGAR_WAIT_KINDS, listInbox, listSessions, openIngestRun, recordCheckIn, setHangarSessionOutcome, upsertNodes, type HangarStatus, type IngestRunHandle } from "@breakdown/core";
-import { createDb, createPool, hangarCheckIns, ingestRuns, nodes, resolveDatabaseUrl, type Database } from "@breakdown/db";
+import { closeIngestRun, HANGAR_WAIT_KINDS, listInbox, listSessions, openIngestRun, readHangarMessages, recordCheckIn, setHangarSessionOutcome, upsertNodes, type HangarStatus, type IngestRunHandle } from "@breakdown/core";
+import { createDb, createPool, hangarCheckIns, hangarMessages, ingestRuns, nodes, resolveDatabaseUrl, type Database } from "@breakdown/db";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createServer, type CreateServerOptions } from "./server.js";
@@ -48,6 +48,7 @@ beforeAll(async () => {
 
 afterAll(async () => {
   await db.delete(hangarCheckIns).where(eq(hangarCheckIns.hangar, HANGAR));
+  if (sessionIds.length > 0) await db.delete(hangarMessages).where(inArray(hangarMessages.sessionId, sessionIds));
   if (sessionIds.length > 0) await db.delete(nodes).where(and(eq(nodes.sourceSystem, "inbox"), inArray(nodes.externalId, sessionIds.map((id) => `hangar-outcome:${id}`))));
   if (sessionIds.length > 0) await db.delete(nodes).where(inArray(nodes.id, sessionIds));
   await db.delete(nodes).where(eq(nodes.sourceSystem, FIXTURE_SOURCE));
@@ -355,6 +356,128 @@ describe("brain_hangar_outcome_request and releasable sessions", () => {
     expect(raw.isError).toBe(true);
     expect(textOf(raw)).toMatch(/read-only/i);
     expect(await db.select({ id: nodes.id }).from(nodes).where(and(eq(nodes.sourceSystem, "inbox"), eq(nodes.externalId, `hangar-outcome:${sessionId}`)))).toEqual([]);
+  });
+});
+
+describe("brain_hangar_message", () => {
+  const messagesOf = async (id: string) => (await readHangarMessages(db, { sessionId: id })).messages;
+
+  it.each(["queued", "running"] as const)("appends a note to a %s session from this client and answers the message id and the state", async (state) => {
+    const client = await connect();
+    const sessionId = state === "queued" ? (await request(client, await workItem("Note fixture"))).sessionId : await endedSession("running");
+    const sent = await call(client, "brain_hangar_message", { session_id: sessionId, text: "Aim for day 120, not 360." });
+    expect(sent).toEqual({ messageId: expect.any(Number), sessionId, state, from: "hangar-tools-test" });
+    expect(await messagesOf(sessionId)).toEqual([
+      expect.objectContaining({
+        id: sent.messageId,
+        kind: "note",
+        body: { text: "Aim for day 120, not 360.", from: "hangar-tools-test", text_for_agent: "[hangar message from hangar-tools-test] Aim for day 120, not 360." },
+      }),
+    ]);
+  });
+
+  it("refuses an ended session, a text outside 1-4000 characters, and a bad id, sending nothing", async () => {
+    const client = await connect();
+    for (const state of ["stopped", "failed"]) {
+      const sessionId = await endedSession(state);
+      const raw = await client.callTool({ name: "brain_hangar_message", arguments: { session_id: sessionId, text: "hello" } });
+      expect(raw.isError).toBe(true);
+      expect(textOf(raw)).toMatch(new RegExp(`is ${state}.*nobody reads its messages`));
+      expect(await messagesOf(sessionId)).toEqual([]);
+    }
+    const open = await endedSession("running");
+    for (const text of ["", "   ", "x".repeat(4001)]) {
+      expect((await client.callTool({ name: "brain_hangar_message", arguments: { session_id: open, text } })).isError).toBe(true);
+    }
+    expect((await client.callTool({ name: "brain_hangar_message", arguments: { session_id: "S", text: "hi" } })).isError).toBe(true);
+    const missing = await client.callTool({ name: "brain_hangar_message", arguments: { session_id: randomUUID(), text: "hi" } });
+    expect(missing.isError).toBe(true);
+    expect(textOf(missing)).toMatch(/does not exist/);
+    expect(await messagesOf(open)).toEqual([]);
+  });
+
+  it("is not advertised in read-only mode, and is refused when called anyway", async () => {
+    const client = await connect({ readOnly: true });
+    expect((await client.listTools()).tools.map((t) => t.name)).not.toContain("brain_hangar_message");
+    const sessionId = await endedSession("running");
+    const raw = await client.callTool({ name: "brain_hangar_message", arguments: { session_id: sessionId, text: "hi" } });
+    expect(raw.isError).toBe(true);
+    expect(textOf(raw)).toMatch(/read-only/i);
+    expect(await messagesOf(sessionId)).toEqual([]);
+  });
+});
+
+describe("brain_hangar_cancel", () => {
+  const messagesOf = async (id: string) => (await readHangarMessages(db, { sessionId: id })).messages;
+
+  it("ends a queued session at once: failed, cancelled by this client, released, and shown in brain_hangar_sessions", async () => {
+    const client = await connect();
+    const item = await workItem("Cancel queued fixture");
+    const { sessionId } = await request(client, item);
+    const cancelled = await call(client, "brain_hangar_cancel", { session_id: sessionId, reason: "Duplicate of another session." });
+    expect(cancelled).toMatchObject({
+      result: "ended",
+      sessionId,
+      state: "failed",
+      cancelRequestedBy: ACTOR,
+      cancelReason: "Duplicate of another session.",
+      failureReason: "cancelled by hangar-tools-test: Duplicate of another session.",
+      released: true,
+      messageId: null,
+    });
+    expect(cancelled.cancelRequestedAt).toMatch(ISO);
+
+    const listed = await call(client, "brain_hangar_sessions", { workItemId: item });
+    expect(listed.sessions[0]).toMatchObject({ id: sessionId, state: "failed", outcome: "tabled", released: true, cancelRequestedAt: cancelled.cancelRequestedAt, cancelReason: "Duplicate of another session." });
+    expect((await call(client, "brain_hangar_sessions", { workItemId: item, releasable: true })).sessions).toEqual([]);
+  });
+
+  it("records the request on a running session without changing its state, appends a cancel message, and repeats idempotently", async () => {
+    const client = await connect();
+    const item = await workItem("Cancel running fixture");
+    const sessionId = await endedSession("running", item);
+    const first = await call(client, "brain_hangar_cancel", { session_id: sessionId, reason: "Wants a shorter run." });
+    expect(first).toMatchObject({ result: "requested", state: "running", cancelRequestedBy: ACTOR, cancelReason: "Wants a shorter run.", released: false, messageId: expect.any(Number) });
+    expect(await messagesOf(sessionId)).toEqual([
+      expect.objectContaining({ id: first.messageId, kind: "cancel", body: { reason: "Wants a shorter run.", from: "hangar-tools-test", text: "[hangar cancel from hangar-tools-test] Wants a shorter run." } }),
+    ]);
+
+    const again = await call(client, "brain_hangar_cancel", { session_id: sessionId, reason: "A different reason." });
+    expect(again).toMatchObject({ result: "already", state: "running", cancelRequestedAt: first.cancelRequestedAt, cancelReason: "Wants a shorter run.", messageId: null });
+    expect(await messagesOf(sessionId)).toHaveLength(1);
+
+    const listed = await call(client, "brain_hangar_sessions", { workItemId: item });
+    expect(listed.sessions[0]).toMatchObject({ id: sessionId, state: "running", cancelRequestedAt: first.cancelRequestedAt, cancelRequestedBy: ACTOR, cancelReason: "Wants a shorter run." });
+  });
+
+  it("refuses a stopped or failed session that was not cancelled, a bad reason, and a bad id, changing nothing", async () => {
+    const client = await connect();
+    for (const state of ["stopped", "failed"]) {
+      const sessionId = await endedSession(state);
+      const raw = await client.callTool({ name: "brain_hangar_cancel", arguments: { session_id: sessionId, reason: "too late" } });
+      expect(raw.isError).toBe(true);
+      expect(textOf(raw)).toMatch(new RegExp(`is ${state}.*nothing to cancel`));
+      expect(await messagesOf(sessionId)).toEqual([]);
+      const [stored] = await db.select({ metadata: nodes.metadata }).from(nodes).where(eq(nodes.id, sessionId));
+      expect(stored!.metadata).not.toHaveProperty("cancel_requested_at");
+    }
+    const open = await endedSession("running");
+    for (const reason of ["", "  ", "x".repeat(501)]) {
+      expect((await client.callTool({ name: "brain_hangar_cancel", arguments: { session_id: open, reason } })).isError).toBe(true);
+    }
+    expect((await client.callTool({ name: "brain_hangar_cancel", arguments: { session_id: "S", reason: "x" } })).isError).toBe(true);
+    expect(await messagesOf(open)).toEqual([]);
+  });
+
+  it("is not advertised in read-only mode, and is refused when called anyway, cancelling nothing", async () => {
+    const client = await connect({ readOnly: true });
+    expect((await client.listTools()).tools.map((t) => t.name)).not.toContain("brain_hangar_cancel");
+    const item = await workItem("Cancel read-only fixture");
+    const { sessionId } = await request(await connect(), item);
+    const raw = await client.callTool({ name: "brain_hangar_cancel", arguments: { session_id: sessionId, reason: "x" } });
+    expect(raw.isError).toBe(true);
+    expect(textOf(raw)).toMatch(/read-only/i);
+    expect((await listSessions(db, { workItemId: item })).sessions[0]).toMatchObject({ state: "queued", cancelRequestedAt: null });
   });
 });
 

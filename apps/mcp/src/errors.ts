@@ -35,6 +35,7 @@ import {
   HangarTransitionError,
   HangarOutcomeRefusedError,
   HangarEndedSessionChangeError,
+  HangarSessionEndedError,
   HangarSessionMergeError,
   HangarOutcomeMergeError,
   KnowledgeStoreError,
@@ -252,8 +253,16 @@ export function mapError(toolName: string, err: unknown): CallToolResult {
         : "Nothing was filed. Hangar has already released this session, so its outcome is final.",
     );
   }
-  if (err instanceof HangarSessionNotFoundError && toolName === "brain_hangar_outcome_request") {
-    return actionable(err, "Nothing was filed. Pass the id of a hangar session from brain_hangar_sessions.");
+  if (err instanceof HangarSessionEndedError) {
+    return actionable(
+      err,
+      err.action === "message"
+        ? "Nothing was sent: an ended session reads no messages. Check its state with brain_hangar_sessions; to carry the instruction forward, queue a new session with brain_hangar_request."
+        : "Nothing was cancelled. Check the session with brain_hangar_sessions; an ended session's disk is released by a person's accept or table (brain_hangar_outcome_request asks them to).",
+    );
+  }
+  if (err instanceof HangarSessionNotFoundError && (toolName === "brain_hangar_outcome_request" || toolName === "brain_hangar_message" || toolName === "brain_hangar_cancel")) {
+    return actionable(err, "Nothing was filed or sent. Pass the id of a hangar session from brain_hangar_sessions.");
   }
   // Only hangar's REST API claims and reports sessions; no MCP tool reaches
   // these today, but a session-state refusal is never something to retry.
