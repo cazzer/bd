@@ -76,6 +76,7 @@ import {
   EdgeUpsertFailedError,
   HangarEndedSessionChangeError,
   HangarOutcomeRefusedError,
+  HangarSessionEndedError,
   HangarSessionNotClaimedByError,
   HangarSessionNotFoundError,
   HangarTransitionError,
@@ -133,6 +134,11 @@ export const MAX_HANGAR_FIELD_LENGTH = 200;
 export const MAX_HANGAR_DISK_PATH_LENGTH = 1024;
 export const MAX_HANGAR_REQUEUE_REASON_LENGTH = 500;
 export const MAX_HANGAR_FAILURE_REASON_LENGTH = 500;
+/** A cancel's reason, and the longest a note's text may be (hangar-session-control). */
+export const MAX_HANGAR_CANCEL_REASON_LENGTH = 500;
+export const MAX_HANGAR_NOTE_LENGTH = 4000;
+/** The longest sender name a note or cancel message carries as `from`. */
+export const MAX_HANGAR_SENDER_LENGTH = 80;
 /** How many unclaimable queued sessions one claim attempt marks failed and passes over before it gives up until the next attempt. */
 export const MAX_CLAIM_CANDIDATES = 3;
 export const MAX_HANGAR_MESSAGE_KIND_LENGTH = 64;
@@ -169,6 +175,9 @@ const KEY = {
   outcome: "outcome",
   outcomeAt: "outcome_at",
   outcomeBy: "outcome_by",
+  cancelRequestedAt: "cancel_requested_at",
+  cancelRequestedBy: "cancel_requested_by",
+  cancelReason: "cancel_reason",
 } as const;
 
 /** Optional text fields and their caps; empty or null deletes the key. */
@@ -181,6 +190,8 @@ const OPTIONAL_TEXT: readonly [string, number][] = [
   [KEY.requeueReason, MAX_HANGAR_REQUEUE_REASON_LENGTH],
   [KEY.failureReason, MAX_HANGAR_FAILURE_REASON_LENGTH],
   [KEY.outcomeBy, MAX_HANGAR_FIELD_LENGTH],
+  [KEY.cancelRequestedBy, MAX_HANGAR_FIELD_LENGTH],
+  [KEY.cancelReason, MAX_HANGAR_CANCEL_REASON_LENGTH],
 ];
 
 // --- The metadata contract (pure) --------------------------------------------
@@ -245,8 +256,8 @@ export interface NormalizeHangarSessionOptions {
  * returns a copy. `state` and `flavor` must be known values and `repo` a
  * non-empty string; the other text fields are trimmed, capped, and free of
  * control characters, and an empty or null one deletes its key; `outcome`,
- * when present, is one of `HANGAR_OUTCOMES`; `claimed_at`, `outcome_at`, and
- * `occurred_at` follow the event-time rules. Unknown keys pass through.
+ * when present, is one of `HANGAR_OUTCOMES`; `claimed_at`, `outcome_at`,
+ * `cancel_requested_at`, and `occurred_at` follow the event-time rules. Unknown keys pass through.
  * Throws `InvalidHangarSessionError` (or `InvalidEventTimeError` for
  * `occurred_at`).
  */
@@ -267,7 +278,7 @@ export function normalizeHangarSessionMetadata(raw: unknown, options: NormalizeH
   const outcome = optionalOutcome(out[KEY.outcome], itemLabel);
   if (outcome === undefined) delete out[KEY.outcome];
   else out[KEY.outcome] = outcome;
-  for (const key of [KEY.claimedAt, KEY.outcomeAt]) {
+  for (const key of [KEY.claimedAt, KEY.outcomeAt, KEY.cancelRequestedAt]) {
     const instant = optionalInstant(key, out[key], itemLabel);
     if (instant === undefined) delete out[key];
     else out[key] = instant;
@@ -321,6 +332,11 @@ export interface HangarSession {
   outcomeBy: string | null;
   /** An outcome is set and hangar has cleared the disk path: it holds nothing for the session any more. */
   released: boolean;
+  /** When someone asked to cancel it (Breakdown's clock); null when nobody has. First request wins. */
+  cancelRequestedAt: string | null;
+  /** Who asked: the caller's actor. */
+  cancelRequestedBy: string | null;
+  cancelReason: string | null;
   /** When it was requested; claims take the oldest first. */
   occurredAt: string | null;
   createdAt: Date;
@@ -399,6 +415,9 @@ function toSession(row: SessionRow): HangarSession {
     outcomeAt: text(m, KEY.outcomeAt),
     outcomeBy: text(m, KEY.outcomeBy),
     released: outcome !== null && diskPath === null,
+    cancelRequestedAt: text(m, KEY.cancelRequestedAt),
+    cancelRequestedBy: text(m, KEY.cancelRequestedBy),
+    cancelReason: text(m, KEY.cancelReason),
     occurredAt: text(m, OCCURRED_AT_KEY),
     createdAt: new Date(row.created_at),
     updatedAt: new Date(row.updated_at),
@@ -423,13 +442,13 @@ interface LockedSessionRow extends Record<string, unknown> {
   now: string | Date;
 }
 
-/** Session `id` (folded through merges), with the database's `now()`; locked `FOR UPDATE` when `lock`. Empty when it is not a session. */
-function readSessionRow(tx: Database | Tx, id: string, lock: boolean): Promise<{ rows: LockedSessionRow[] }> {
+/** Session `id` (folded through merges), with the database's `now()`; locked `FOR UPDATE` or `FOR SHARE` as `lock` says. Empty when it is not a session. */
+function readSessionRow(tx: Database | Tx, id: string, lock: false | "share" | "update"): Promise<{ rows: LockedSessionRow[] }> {
   return tx.execute<LockedSessionRow>(sql`
     SELECT s.id, s.node_type, s.source_system, s.external_id, s.title, s.content, s.metadata, now() AS now
     FROM nodes s
     WHERE s.id = (SELECT COALESCE(merged_into, id) FROM nodes WHERE id = ${id}::uuid) AND ${IS_SESSION}
-    ${lock ? sql`FOR UPDATE` : sql``}
+    ${lock === "update" ? sql`FOR UPDATE` : lock === "share" ? sql`FOR SHARE` : sql``}
   `);
 }
 
@@ -703,7 +722,7 @@ function contractField(key: string, value: unknown): unknown {
   const optional = OPTIONAL_TEXT.find(([k]) => k === key);
   if (optional !== undefined) return optionalText(key, value, optional[1]);
   if (key === KEY.outcome) return optionalOutcome(value);
-  if (key === KEY.claimedAt || key === KEY.outcomeAt) return optionalInstant(key, value);
+  if (key === KEY.claimedAt || key === KEY.outcomeAt || key === KEY.cancelRequestedAt) return optionalInstant(key, value);
   if (key === OCCURRED_AT_KEY) return normalizeOccurredAt({ [OCCURRED_AT_KEY]: value })[OCCURRED_AT_KEY];
   return UNKNOWN_FIELD;
 }
@@ -799,15 +818,15 @@ async function changeClaimedSession(
   hangar: string,
   id: string,
   what: string,
-  change: (current: Record<string, unknown>) => { metadata: Record<string, unknown>; revoke: boolean },
+  change: (current: Record<string, unknown>, now: Date) => { metadata: Record<string, unknown>; revoke: boolean },
 ): Promise<SessionWriteResult> {
-  const read = (tx: Database | Tx, lock: boolean) => readSessionRow(tx, id, lock);
+  const read = (tx: Database | Tx, lock: false | "update") => readSessionRow(tx, id, lock);
   const decide = (row: LockedSessionRow | undefined): { row: LockedSessionRow; metadata: Record<string, unknown>; revoke: boolean } => {
     if (!row) throw new HangarSessionNotFoundError(id);
     const current = normalizeHangarSessionMetadata(row.metadata);
     const claimedBy = (current[KEY.claimedBy] as string | undefined) ?? null;
     if (claimedBy !== hangar) throw new HangarSessionNotClaimedByError(row.id, hangar, claimedBy);
-    const { metadata, revoke } = change(current);
+    const { metadata, revoke } = change(current, new Date(row.now));
     return { row, metadata: normalizeHangarSessionMetadata(metadata), revoke };
   };
 
@@ -815,7 +834,7 @@ async function changeClaimedSession(
   const run = await openIngestRun(db, HANGAR_SOURCE_SYSTEM, { actor: hangar });
   try {
     return await db.transaction(async (tx) => {
-      const { row, metadata, revoke } = decide((await read(tx, true)).rows[0]);
+      const { row, metadata, revoke } = decide((await read(tx, "update")).rows[0]);
       await writeSessionNode(tx, run, { externalId: row.external_id, title: row.title, content: row.content, metadata }, what);
       const revokedTokens = revoke ? await revokeSessionTokens(tx, row.id) : 0;
       return { session: await loadSession(tx, row.id), revokedTokens };
@@ -903,16 +922,23 @@ export interface RequeueSessionInput {
  * Returns a claimed session to the queue with `reason`, when hangar cannot
  * start it: state `queued`, the claim and placement fields cleared,
  * `occurred_at` kept (so it keeps its place in line), and the session token
- * revoked in the same transaction. Only from `claimed`.
+ * revoked in the same transaction. Only from `claimed`. A session someone
+ * asked to cancel while it was claimed is not requeued: it ends `failed` the
+ * way a cancelled queued session does (`endCancelledSession`), and the answer
+ * carries that state.
  */
 export async function requeueSession(db: Database, input: RequeueSessionInput): Promise<SessionWriteResult> {
   const hangar = hangarName(input.hangar);
   const id = assertUuid(input.id, "session id");
   const reason = requiredText(KEY.requeueReason, input.reason, MAX_HANGAR_REQUEUE_REASON_LENGTH);
 
-  return changeClaimedSession(db, hangar, id, "requeueSession", (current) => {
+  return changeClaimedSession(db, hangar, id, "requeueSession", (current, now) => {
     const from = current[KEY.state] as HangarSessionState;
     if (from !== "claimed") throw new HangarTransitionError(from, "queued");
+    // A cancel was asked for while hangar held it: it does not rejoin the queue (`endCancelledSession`).
+    if (current[KEY.cancelRequestedAt] !== undefined) {
+      return { metadata: endCancelledSession(current, now, (current[KEY.cancelRequestedBy] as string | undefined) ?? "human"), revoke: true };
+    }
     const { [KEY.claimedBy]: _by, [KEY.claimedAt]: _at, [KEY.container]: _c, [KEY.host]: _h, [KEY.diskPath]: _d, ...rest } = current;
     return { metadata: { ...rest, [KEY.state]: "queued", [KEY.requeueReason]: reason }, revoke: true };
   });
@@ -1012,9 +1038,189 @@ export async function setHangarSessionOutcome(db: Database, input: SetHangarSess
  */
 export async function unsafeSetHangarSessionOutcomeInTx(tx: Tx, run: IngestRunHandle, input: SetHangarSessionOutcomeInput): Promise<SetHangarSessionOutcomeResult> {
   const args = outcomeArgs(input);
-  const { row, metadata } = decideOutcome((await readSessionRow(tx, args.id, true)).rows[0], args.id, args.outcome, args.actor);
+  const { row, metadata } = decideOutcome((await readSessionRow(tx, args.id, "update")).rows[0], args.id, args.outcome, args.actor);
   if (metadata !== null) await writeSessionNode(tx, run, { externalId: row.external_id, title: row.title, content: row.content, metadata }, "setHangarSessionOutcome");
   return { session: await loadSession(tx, row.id), changed: metadata !== null };
+}
+
+// --- Notes and cancels (hangar-session-control) -------------------------------------------
+//
+// A person, or the agent driving for them, can tell an open session something
+// new (`sendHangarNote`) or ask it to stop (`cancelHangarSession`). Both are
+// requests: Breakdown never ends a session hangar holds. A note is a `note`
+// message on the session's stream, nothing more. A cancel of a queued session
+// ends it at once (below); a cancel of a claimed or running one records
+// `cancel_requested_at`, `cancel_requested_by`, and `cancel_reason` on the
+// session (first request wins) and appends a `cancel` message; hangar lists
+// its sessions each check-in, sees the field, stops the worker, saves its
+// work in progress, and reports the end itself.
+//
+// A cancelled queued session never held a disk, so no person need release it:
+// it ends `failed` with `failure_reason` "cancelled by <who>: <reason>", and
+// with the outcome `tabled` (outcome_by the canceller) and no disk path, which
+// is `released` as the model already defines it, so it is never "awaiting
+// review" and hangar has nothing to delete. This is the one outcome Breakdown
+// sets without a person's accept or table, and only for a session that held
+// nothing: it is the cancel's own consequence, not a decision about a disk.
+// The decision runs under the row lock, so a claim racing it either took the
+// row first (the cancel then sees `claimed` and records a request) or finds it
+// failed and skips it.
+
+/** A sender's short name for a message's `from`: the token client before " via ", else the client's name without its version; "human" when unknown. */
+export function senderName(actor: string | undefined): string {
+  const trimmed = (actor ?? "").replace(/\s+/g, " ").trim();
+  if (trimmed === "") return "human";
+  const via = trimmed.indexOf(" via ");
+  const name = via >= 0 ? trimmed.slice(0, via) : trimmed.replace(/ \S+$/, "");
+  return fitField(name, MAX_HANGAR_SENDER_LENGTH) || "human";
+}
+
+/**
+ * `text` as one line group a worker can hand to an agent: the first line
+ * follows `prefix`, and every later line is indented behind "| ", so no line
+ * after the first can begin with `[hangar` and pose as another sender's
+ * message. Line breaks of every kind (CRLF, CR, NEL, LS, PS) count.
+ */
+function asAgentLines(prefix: string, text: string): string {
+  return `${prefix}${text.replace(/\r\n|[\r\u0085\u2028\u2029]/g, "\n").split("\n").join("\n  | ")}`;
+}
+
+/** The metadata of a session that ends because someone cancelled it before it held a disk (module section above). */
+function endCancelledSession(current: Record<string, unknown>, now: Date, by: string, reason?: string): Record<string, unknown> {
+  const { [KEY.container]: _c, [KEY.host]: _h, [KEY.diskPath]: _d, ...rest } = current;
+  const why = reason ?? (current[KEY.cancelReason] as string | undefined) ?? "cancelled";
+  const requestedBy = (current[KEY.cancelRequestedBy] as string | undefined) ?? by;
+  return {
+    ...rest,
+    [KEY.state]: "failed",
+    [KEY.failureReason]: fitField(`cancelled by ${senderName(requestedBy)}: ${why}`, MAX_HANGAR_FAILURE_REASON_LENGTH),
+    [KEY.cancelRequestedAt]: current[KEY.cancelRequestedAt] ?? now,
+    [KEY.cancelRequestedBy]: requestedBy,
+    [KEY.cancelReason]: why,
+    [KEY.outcome]: "tabled",
+    [KEY.outcomeAt]: now,
+    [KEY.outcomeBy]: requestedBy,
+  };
+}
+
+export interface SendHangarNoteInput {
+  id: string;
+  /** 1–`MAX_HANGAR_NOTE_LENGTH` characters. */
+  text: string;
+  /** The caller (the admitted MCP client's actor); `from` is derived from it (`senderName`). */
+  actor?: string;
+}
+
+export interface SendHangarNoteResult {
+  session: HangarSession;
+  messageId: number;
+  from: string;
+}
+
+/**
+ * Appends a `note` message `{ text, from, text_for_agent }` to a queued,
+ * claimed, or running session's stream (`HangarSessionEndedError` for an
+ * ended one, `HangarSessionNotFoundError` for a non-session). The session is
+ * read under a share lock so a note cannot land after the session ended.
+ * Writes no node revision: a message is delivery, not knowledge; the sender is
+ * in the message's `from`.
+ */
+export async function sendHangarNote(db: Database, input: SendHangarNoteInput): Promise<SendHangarNoteResult> {
+  const id = assertUuid(input.id, "session id");
+  const text = requiredText("text", input.text, MAX_HANGAR_NOTE_LENGTH);
+  const from = senderName(input.actor);
+  return db.transaction(async (tx) => {
+    const row = (await readSessionRow(tx, id, "share")).rows[0];
+    if (!row) throw new HangarSessionNotFoundError(id);
+    const state = row.metadata[KEY.state];
+    if (typeof state === "string" && (HANGAR_FINAL_STATES as readonly string[]).includes(state)) throw new HangarSessionEndedError(row.id, state, "message");
+    const { id: messageId } = await appendHangarMessage(tx, {
+      sessionId: row.id,
+      kind: "note",
+      body: { text, from, text_for_agent: asAgentLines(`[hangar message from ${from}] `, text) },
+    });
+    return { session: await loadSession(tx, row.id), messageId, from };
+  });
+}
+
+export interface CancelHangarSessionInput {
+  id: string;
+  /** 1–`MAX_HANGAR_CANCEL_REASON_LENGTH` characters. */
+  reason: string;
+  /** The caller (the admitted MCP client's actor): the run's actor and `cancel_requested_by`. */
+  actor?: string;
+}
+
+export interface CancelHangarSessionResult {
+  session: HangarSession;
+  /**
+   * `ended`: it was queued and is now `failed`, cancelled and released.
+   * `requested`: it was claimed or running; the request is recorded and hangar ends it.
+   * `already`: a cancel was requested earlier (first request wins, nothing was written), whatever state the session is in now.
+   */
+  result: "ended" | "requested" | "already";
+  /** The `cancel` message appended; null unless `result` is `requested`. */
+  messageId: number | null;
+}
+
+type CancelDecision =
+  | { kind: "already"; row: LockedSessionRow }
+  | { kind: "end" | "request"; row: LockedSessionRow; metadata: Record<string, unknown> };
+
+function decideCancel(row: LockedSessionRow | undefined, id: string, reason: string, actor: string): CancelDecision {
+  if (!row) throw new HangarSessionNotFoundError(id);
+  const current = normalizeHangarSessionMetadata(row.metadata);
+  if (current[KEY.cancelRequestedAt] !== undefined) return { kind: "already", row };
+  const state = current[KEY.state] as HangarSessionState;
+  if (HANGAR_FINAL_STATES.includes(state)) throw new HangarSessionEndedError(row.id, state, "cancel");
+  const now = new Date(row.now);
+  if (state === "queued") return { kind: "end", row, metadata: normalizeHangarSessionMetadata(endCancelledSession({ ...current, [KEY.cancelReason]: reason, [KEY.cancelRequestedBy]: actor }, now, actor)) };
+  return {
+    kind: "request",
+    row,
+    metadata: normalizeHangarSessionMetadata({ ...current, [KEY.cancelRequestedAt]: now, [KEY.cancelRequestedBy]: actor, [KEY.cancelReason]: reason }),
+  };
+}
+
+/**
+ * Cancels session `id` (module section above). Refuses an ended session that
+ * nobody asked to cancel (`HangarSessionEndedError`); a repeat of an earlier
+ * request returns it unchanged, so an agent can retry after a lost answer.
+ * The change is one transaction under a `hangar` run whose actor is the
+ * caller, so it is a revision of the session attributed to them. The checks
+ * run first on an unlocked read, so a refusal or a repeat opens no run, and
+ * again under the row lock, which decides.
+ */
+export async function cancelHangarSession(db: Database, input: CancelHangarSessionInput): Promise<CancelHangarSessionResult> {
+  const id = assertUuid(input.id, "session id");
+  const reason = requiredText("reason", input.reason, MAX_HANGAR_CANCEL_REASON_LENGTH);
+  const actor = requesterOf(input.actor) ?? "human";
+
+  const pre = decideCancel((await readSessionRow(db, id, false)).rows[0], id, reason, actor);
+  if (pre.kind === "already") return { session: await loadSession(db, pre.row.id), result: "already", messageId: null };
+
+  const run = await openIngestRun(db, HANGAR_SOURCE_SYSTEM, { actor });
+  try {
+    return await db.transaction(async (tx) => {
+      const decided = decideCancel((await readSessionRow(tx, id, "update")).rows[0], id, reason, actor);
+      if (decided.kind === "already") return { session: await loadSession(tx, decided.row.id), result: "already" as const, messageId: null };
+      const { row, metadata } = decided;
+      await writeSessionNode(tx, run, { externalId: row.external_id, title: row.title, content: row.content, metadata }, "cancelHangarSession");
+      if (decided.kind === "end") {
+        await revokeSessionTokens(tx, row.id);
+        return { session: await loadSession(tx, row.id), result: "ended" as const, messageId: null };
+      }
+      const from = senderName(actor);
+      const { id: messageId } = await appendHangarMessage(tx, {
+        sessionId: row.id,
+        kind: "cancel",
+        body: { reason, from, text: asAgentLines(`[hangar cancel from ${from}] `, reason) },
+      });
+      return { session: await loadSession(tx, row.id), result: "requested" as const, messageId };
+    });
+  } finally {
+    await closeIngestRun(db, run);
+  }
 }
 
 // --- Listing ---------------------------------------------------------------------------

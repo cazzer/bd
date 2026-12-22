@@ -199,6 +199,8 @@ async function sessionsJson(db: Database, sessions: readonly HangarSession[]): P
     outcome_at: s.outcomeAt,
     outcome_by: s.outcomeBy,
     released: s.released,
+    cancel_requested_at: s.cancelRequestedAt,
+    cancel_reason: s.cancelReason,
   }));
 }
 

@@ -768,6 +768,26 @@ export class HangarOutcomeRefusedError extends KnowledgeStoreError {
 }
 
 /**
+ * A message to, or a cancel of, a hangar session that has ended (`stopped` or
+ * `failed`): nobody reads an ended session's messages and there is nothing
+ * left to cancel (hangar.ts `sendHangarNote`, `cancelHangarSession`). Nothing
+ * was written.
+ */
+export class HangarSessionEndedError extends KnowledgeStoreError {
+  constructor(
+    readonly sessionId: string,
+    readonly state: string,
+    readonly action: "message" | "cancel",
+  ) {
+    super(
+      action === "message"
+        ? `hangar session ${sessionId} is ${state}, so nobody reads its messages; a note goes only to a queued, claimed, or running session`
+        : `hangar session ${sessionId} is ${state}: it has ended, so there is nothing to cancel`,
+    );
+  }
+}
+
+/**
  * A hangar `PATCH` (hangar.ts `updateSession`) an ended session cannot take
  * (`kind`): a non-null `container`, `host`, or `disk_path` on an ended
  * session (`value`: an ended session's placement only clears, so a released
