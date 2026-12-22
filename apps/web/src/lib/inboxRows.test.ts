@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { filterBySource, groupByWork, hangarOriginLabel, needsMeItem, needsMeItemCount, needsMeRows, reviewKey, sourcesOf } from "./inboxRows.js";
+import { filterBySource, groupByWork, hangarOriginLabel, needsMeItem, needsMeItemCount, needsMeRows, reviewKey, sourcesOf, dueChip } from "./inboxRows.js";
 
 const item = (id: string, priority: number, at: string, extra: Partial<{ status: string; parentId: string | null; source: string }> = {}) => ({
   id,
@@ -119,5 +119,19 @@ describe("hangarOriginLabel", () => {
   it("labels an item a hangar session filed, in words, and nothing else", () => {
     expect(hangarOriginLabel({ hangarSession: "0b6f2c1e-6d2a-4c1f-9a51-3f1c1b2e7d10" })).toBe("from hangar session");
     expect(hangarOriginLabel({ hangarSession: null })).toBeNull();
+  });
+});
+
+describe("dueChip (inbox-deadline-escalation)", () => {
+  it("says the date relative to today and flags today, tomorrow, and past", () => {
+    expect(dueChip("2026-12-07", "hard", "2026-12-03")).toEqual({ text: "due Mon 12/7", urgent: false, hard: true });
+    expect(dueChip("2026-12-07", "hard", "2026-12-06")).toEqual({ text: "due tomorrow", urgent: true, hard: true });
+    expect(dueChip("2026-12-07", null, "2026-12-07")).toEqual({ text: "due today", urgent: true, hard: false });
+    expect(dueChip("2026-12-07", "soft", "2026-12-09")).toEqual({ text: "overdue since Mon 12/7", urgent: true, hard: false });
+  });
+
+  it("is null without a usable date", () => {
+    expect(dueChip(null, "hard", "2026-12-07")).toBeNull();
+    expect(dueChip("12/7", null, "2026-12-07")).toBeNull();
   });
 });
